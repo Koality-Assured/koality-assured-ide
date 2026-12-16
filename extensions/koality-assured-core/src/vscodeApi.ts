@@ -1,0 +1,170 @@
+import { createRequire } from "node:module";
+
+export interface Disposable {
+  dispose(): void;
+}
+
+export type Event<T> = (listener: (e: T) => void) => Disposable;
+
+export interface EventEmitter<T> extends Disposable {
+  readonly event: Event<T>;
+  fire(data: T): void;
+}
+
+export interface ThemeColor {
+  readonly id: string;
+}
+
+export interface ThemeIcon {
+  readonly id: string;
+  readonly color?: ThemeColor;
+}
+
+export interface Command {
+  command: string;
+  title: string;
+  arguments?: unknown[];
+}
+
+export const TreeItemCollapsibleState = {
+  None: 0,
+  Collapsed: 1,
+  Expanded: 2,
+} as const;
+
+export type TreeItemCollapsibleStateValue =
+  (typeof TreeItemCollapsibleState)[keyof typeof TreeItemCollapsibleState];
+
+export interface TreeItem {
+  label?: string;
+  id?: string;
+  description?: string;
+  tooltip?: string;
+  collapsibleState?: TreeItemCollapsibleStateValue;
+  iconPath?: ThemeIcon;
+  contextValue?: string;
+  command?: Command;
+}
+
+export interface TreeDataProvider<T> {
+  readonly onDidChangeTreeData?: Event<T | undefined | null | void>;
+  getTreeItem(element: T): TreeItem | Promise<TreeItem>;
+  getChildren(element?: T): T[] | Promise<T[]>;
+}
+
+export interface CancellationToken {
+  readonly isCancellationRequested: boolean;
+}
+
+export interface WebviewOptions {
+  enableScripts?: boolean;
+  localResourceRoots?: ReadonlyArray<unknown>;
+}
+
+export interface Webview {
+  options: WebviewOptions;
+  html: string;
+  cspSource: string;
+  postMessage(message: unknown): Promise<boolean> | boolean;
+  onDidReceiveMessage: Event<unknown>;
+}
+
+export interface WebviewView {
+  readonly webview: Webview;
+  readonly title?: string;
+  description?: string;
+  show?(preserveFocus?: boolean): void;
+  onDidDispose?: Event<void>;
+}
+
+export interface WebviewViewResolveContext {
+  readonly state?: unknown;
+}
+
+export interface WebviewViewProvider {
+  resolveWebviewView(
+    webviewView: WebviewView,
+    context: WebviewViewResolveContext,
+    token: CancellationToken
+  ): void | Promise<void>;
+}
+
+export const StatusBarAlignment = {
+  Left: 1,
+  Right: 2,
+} as const;
+
+export type StatusBarAlignmentValue =
+  (typeof StatusBarAlignment)[keyof typeof StatusBarAlignment];
+
+export interface StatusBarItem extends Disposable {
+  text: string;
+  tooltip?: string;
+  command?: string | Command;
+  color?: string | ThemeColor;
+  backgroundColor?: ThemeColor;
+  name?: string;
+  show(): void;
+  hide(): void;
+}
+
+export interface ExtensionContext {
+  readonly subscriptions: Disposable[];
+  readonly extensionUri?: unknown;
+  readonly globalStorageUri?: unknown;
+}
+
+export interface WorkspaceConfiguration {
+  get<T>(section: string, defaultValue?: T): T;
+}
+
+export interface VscodeApi {
+  readonly window: {
+    registerWebviewViewProvider(
+      viewId: string,
+      provider: WebviewViewProvider,
+      options?: { readonly webviewOptions?: { readonly retainContextWhenHidden?: boolean } }
+    ): Disposable;
+    registerTreeDataProvider<T>(viewId: string, treeDataProvider: TreeDataProvider<T>): Disposable;
+    createStatusBarItem(alignment?: StatusBarAlignmentValue, priority?: number): StatusBarItem;
+    showInformationMessage(message: string, ...items: string[]): Promise<string | undefined>;
+    showWarningMessage(message: string, ...items: string[]): Promise<string | undefined>;
+    showQuickPick(
+      items: readonly string[],
+      options?: { readonly placeHolder?: string }
+    ): Promise<string | undefined>;
+  };
+  readonly commands: {
+    registerCommand(command: string, callback: (...args: unknown[]) => unknown): Disposable;
+    executeCommand(command: string, ...rest: unknown[]): Promise<unknown>;
+  };
+  readonly workspace?: {
+    getConfiguration(section?: string): WorkspaceConfiguration;
+  };
+  readonly EventEmitter: new <T>() => EventEmitter<T>;
+  readonly ThemeColor: new (id: string) => ThemeColor;
+  readonly ThemeIcon: new (id: string, color?: ThemeColor) => ThemeIcon;
+  readonly TreeItem: new (
+    label: string,
+    collapsibleState?: TreeItemCollapsibleStateValue
+  ) => TreeItem;
+  readonly TreeItemCollapsibleState?: typeof TreeItemCollapsibleState;
+  readonly StatusBarAlignment?: typeof StatusBarAlignment;
+}
+
+/**
+ * Resolves the VS Code Extension Host API, or returns the provided test override.
+ */
+export async function resolveVscodeApi(override?: VscodeApi): Promise<VscodeApi> {
+  if (override) {
+    return override;
+  }
+
+  const moduleId = "vscode";
+  try {
+    return (await import(moduleId)) as VscodeApi;
+  } catch {
+    const require = createRequire(import.meta.url);
+    return require(moduleId) as VscodeApi;
+  }
+}

@@ -3,7 +3,7 @@ import tseslint from "typescript-eslint";
 
 export default tseslint.config(
   {
-    ignores: ["node_modules/**", ".upstream/**", "dist/**", "out/**", "patches/**"],
+    ignores: ["node_modules/**", ".upstream/**", "dist/**", "out/**", "patches/**", "extensions/**/out/**"],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
