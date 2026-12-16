@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
 import { overlayBuiltinExtensions, parseArgs } from "../build/scripts/prepare-source.ts";
 import {
@@ -216,6 +217,7 @@ test("koality-assured-core package.json manifest matches requirements", () => {
       "koality.syncBaseline",
       "koality.compactSession",
       "koality.refreshWorktrees",
+      "koality.cancelTurn",
     ]
   );
 
@@ -260,6 +262,7 @@ test("activate registers all 3 views, 5 commands, and 3 status bar items and dea
     "koality.syncBaseline",
     "koality.compactSession",
     "koality.refreshWorktrees",
+    "koality.cancelTurn",
   ]) {
     assert.equal(mock.registeredCommands.has(cmd), true, `Expected command ${cmd}`);
   }
@@ -576,4 +579,137 @@ test("activate enforces configuration provenance and Workspace Trust gate", asyn
   });
   assert.equal(yoloAllowedTrusted, "allow_session");
   await deactivate();
+});
+
+test("ChatViewProvider webview renders user message once, updates milestone-hint, and wires Stop/Cancel", async () => {
+  const mock = createMockVscode();
+  let cancelCalls = 0;
+  const provider = new ChatViewProvider(mock.api, {
+    onCancelRequested: () => {
+      cancelCalls += 1;
+    },
+  });
+
+  const idleHtml = provider.renderHtml({ nonce: "n-idle", turnActive: false });
+  assert.match(idleHtml, /<button type="button" id="cancel-btn" class="btn-secondary" disabled>Stop<\/button>/);
+
+  const activeHtml = provider.renderHtml({ nonce: "n-active", turnActive: true });
+  assert.match(activeHtml, /<button type="button" id="cancel-btn" class="btn-secondary">Stop<\/button>/);
+
+  function createFakeNode(tagName) {
+    return {
+      tagName,
+      className: "",
+      textContent: "",
+      value: "",
+      disabled: false,
+      children: [],
+      listeners: new Map(),
+      appendChild(child) {
+        this.children.push(child);
+      },
+      addEventListener(type, fn) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      },
+      dispatch(type, event = { preventDefault() {} }) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn(event);
+        }
+      },
+    };
+  }
+
+  const form = createFakeNode("form");
+  const input = createFakeNode("textarea");
+  const compactBtn = createFakeNode("button");
+  const cancelBtn = createFakeNode("button");
+  cancelBtn.disabled = true;
+  const transcript = createFakeNode("main");
+  const streamOutput = createFakeNode("div");
+  const milestoneRegion = createFakeNode("div");
+  const milestoneHint = createFakeNode("span");
+  const windowListeners = new Map();
+
+  let webviewMessageHandler;
+  const mockWebviewView = {
+    webview: {
+      options: {},
+      html: "",
+      cspSource: "vscode-webview://test",
+      postMessage(msg) {
+        for (const fn of windowListeners.get("message") ?? []) {
+          fn({ data: msg });
+        }
+        return true;
+      },
+      onDidReceiveMessage(listener) {
+        webviewMessageHandler = listener;
+        return { dispose() {} };
+      },
+    },
+  };
+
+  provider.resolveWebviewView(mockWebviewView, {}, { isCancellationRequested: false });
+
+  const scriptMatch = mockWebviewView.webview.html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, "Expected inline webview script");
+
+  const nodesById = new Map([
+    ["composer-form", form],
+    ["prompt-input", input],
+    ["compact-btn", compactBtn],
+    ["cancel-btn", cancelBtn],
+    ["transcript", transcript],
+    ["stream-output", streamOutput],
+    ["status-milestones", milestoneRegion],
+  ]);
+
+  const sandbox = {
+    acquireVsCodeApi: () => ({
+      postMessage: (msg) => {
+        void webviewMessageHandler(msg);
+      },
+    }),
+    document: {
+      getElementById: (id) => nodesById.get(id) ?? null,
+      querySelector: (selector) => (selector === ".milestone-hint" ? milestoneHint : null),
+      createElement: (tag) => createFakeNode(tag),
+    },
+    window: {
+      addEventListener: (type, fn) => {
+        const list = windowListeners.get(type) ?? [];
+        list.push(fn);
+        windowListeners.set(type, list);
+      },
+    },
+  };
+
+  vm.runInNewContext(scriptMatch[1], sandbox);
+
+  input.value = "hello single render";
+  form.dispatch("submit", { preventDefault() {} });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  assert.equal(provider.getMessages().length, 1);
+  assert.equal(transcript.children.length, 1);
+  assert.equal(transcript.children[0].children[1].textContent, "hello single render");
+
+  provider.postMilestone("Streaming turn...");
+  assert.equal(milestoneRegion.textContent, "Streaming turn...");
+  assert.equal(milestoneHint.textContent, "Streaming turn...");
+
+  cancelBtn.dispatch("click");
+  assert.equal(cancelCalls, 0);
+
+  provider.setTurnActive(true);
+  assert.equal(cancelBtn.disabled, false);
+  cancelBtn.dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(cancelCalls, 1);
+
+  provider.setTurnActive(false);
+  assert.equal(cancelBtn.disabled, true);
+  provider.dispose();
 });

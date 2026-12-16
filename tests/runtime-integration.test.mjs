@@ -498,3 +498,71 @@ test("Untrusted workspace blocks spawning ACP host on prompt submission", async 
 
   await deactivate();
 });
+
+test("Mid-turn cancel sends session/cancel without stopping ACP host and unblocks queued prompts", async (t) => {
+  const mock = createMockVscode({ isTrusted: true });
+  const context = { subscriptions: [] };
+
+  t.after(async () => {
+    await deactivate();
+  });
+
+  const ext = await activate(context, mock.api, {
+    enableSessionSync: false,
+    acpBinaryPath: process.execPath,
+    acpBinaryArgs: [mockAgentPath],
+    acpCwd: repoRoot,
+  });
+
+  const webview = attachMockWebview(ext.chatViewProvider);
+
+  const slowThoughtSeen = webview.waitForMessage(
+    (msg) => msg.type === "milestone" && msg.text === "Thinking: working slowly..."
+  );
+  const turnActiveSeen = webview.waitForMessage(
+    (msg) => msg.type === "turnState" && msg.active === true
+  );
+
+  webview.sendFromWebview({ type: "prompt", text: "[slow-turn]" });
+  webview.sendFromWebview({ type: "prompt", text: "follow up after cancel" });
+
+  await slowThoughtSeen;
+  await turnActiveSeen;
+
+  const host = ext.agentHost;
+  assert.ok(host);
+  const originalPid = host.pid;
+  assert.ok(typeof originalPid === "number" && originalPid > 0);
+  assert.equal(ext.chatViewProvider.isTurnActive(), true);
+
+  const cancelledMilestoneSeen = webview.waitForMessage(
+    (msg) => msg.type === "milestone" && msg.text === "Turn cancelled."
+  );
+  const followUpCompleteSeen = webview.waitForMessage(
+    (msg) => msg.type === "milestone" && msg.text === "Turn complete."
+  );
+
+  webview.sendFromWebview({ type: "cancel" });
+  await cancelledMilestoneSeen;
+  await followUpCompleteSeen;
+
+  assert.equal(ext.chatViewProvider.isTurnActive(), false);
+  assert.equal(ext.agentHost, host);
+  assert.equal(host.isRunning, true);
+  assert.equal(host.pid, originalPid);
+  assert.equal(isPidAlive(originalPid), true);
+
+  assert.ok(
+    webview.postedMessages.some((msg) => msg.type === "turnState" && msg.active === false)
+  );
+  assert.deepEqual(
+    ext.chatViewProvider.getMessages().map((m) => [m.role, m.content]),
+    [
+      ["user", "[slow-turn]"],
+      ["user", "follow up after cancel"],
+      ["assistant", "echo:follow up after cancel"],
+    ]
+  );
+
+  await deactivate();
+});

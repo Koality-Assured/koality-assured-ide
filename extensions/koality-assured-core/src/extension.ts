@@ -4,6 +4,7 @@ import {
   isPlainObject,
   type AcpPermissionDecision,
   type AcpPermissionRequestParams,
+  type AcpSessionPromptResult,
   type AcpSessionUpdateNotificationParams,
   type AcpToolCallStatusUpdate,
   type AcpToolCallUpdate,
@@ -214,6 +215,8 @@ export async function activate(
   let agentHost: HarnessAgentHostService | undefined;
   let agentHostInitPromise: Promise<HarnessAgentHostService> | undefined;
   let acpSessionId: string | undefined;
+  let activeTurnSessionId: string | undefined;
+  let activeTurnCancelled = false;
   let activeAssistantTurnBuffer = "";
   let promptQueue: Promise<void> = Promise.resolve();
 
@@ -227,6 +230,9 @@ export async function activate(
       },
       onCompactRequested: async () => {
         await vscode.commands.executeCommand("koality.compactSession");
+      },
+      onCancelRequested: async () => {
+        await vscode.commands.executeCommand("koality.cancelTurn");
       },
     })
   );
@@ -338,6 +344,9 @@ export async function activate(
         if (agentHost === host) {
           agentHost = undefined;
           acpSessionId = undefined;
+          activeTurnSessionId = undefined;
+          activeTurnCancelled = false;
+          chatViewProvider.setTurnActive(false);
         }
       });
 
@@ -396,11 +405,25 @@ export async function activate(
         }
       }
 
+      const turnSessionId = acpSessionId;
       activeAssistantTurnBuffer = "";
+      activeTurnSessionId = turnSessionId;
+      activeTurnCancelled = false;
       chatViewProvider.clearStream();
+      chatViewProvider.setTurnActive(true);
       chatViewProvider.postMilestone("Running prompt via Koality Harness ACP...");
 
-      const result = await host.prompt(acpSessionId, promptText);
+      let result: AcpSessionPromptResult;
+      try {
+        result = await host.prompt(turnSessionId, promptText);
+      } finally {
+        if (activeTurnSessionId === turnSessionId) {
+          activeTurnSessionId = undefined;
+        }
+        activeTurnCancelled = false;
+        chatViewProvider.setTurnActive(false);
+      }
+
       const replyText = activeAssistantTurnBuffer;
       activeAssistantTurnBuffer = "";
       chatViewProvider.clearStream();
@@ -408,7 +431,9 @@ export async function activate(
       if (replyText.length > 0) {
         chatViewProvider.appendMessage("assistant", replyText);
       }
-      if (result.stopReason === "end_turn") {
+      if (result.stopReason === "cancelled") {
+        chatViewProvider.postMilestone("Turn cancelled.");
+      } else if (result.stopReason === "end_turn") {
         chatViewProvider.postMilestone("Turn complete.");
       } else {
         chatViewProvider.postMilestone(`Turn ended (${result.stopReason}).`);
@@ -423,12 +448,37 @@ export async function activate(
     }
   };
 
+  const cancelActiveTurn = async (): Promise<boolean> => {
+    if (disposed || !agentHost?.isRunning || !activeTurnSessionId) {
+      chatViewProvider.setTurnActive(false);
+      chatViewProvider.postMilestone("No active agent turn to cancel.");
+      return false;
+    }
+    if (activeTurnCancelled) {
+      return true;
+    }
+    activeTurnCancelled = true;
+    chatViewProvider.postMilestone("Cancelling active agent turn...");
+    try {
+      await agentHost.cancel(activeTurnSessionId);
+      return true;
+    } catch (err) {
+      activeTurnCancelled = false;
+      const detail = err instanceof Error ? err.message : String(err);
+      chatViewProvider.postMilestone(`Failed to cancel active turn: ${detail}`);
+      return false;
+    }
+  };
+
   trackDisposable(context, {
     dispose: () => {
       disposed = true;
       const hostToStop = agentHost;
       agentHost = undefined;
       acpSessionId = undefined;
+      activeTurnSessionId = undefined;
+      activeTurnCancelled = false;
+      chatViewProvider.setTurnActive(false);
       if (hostToStop) {
         activeCleanupPromises.push(hostToStop.stop());
       } else if (agentHostInitPromise) {
@@ -556,6 +606,13 @@ export async function activate(
       if (activeWorktree) {
         statusBar.updateWorktree(activeWorktree.branch, activeWorktree.slug);
       }
+    })
+  );
+
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand("koality.cancelTurn", async (): Promise<boolean> => {
+      return cancelActiveTurn();
     })
   );
 

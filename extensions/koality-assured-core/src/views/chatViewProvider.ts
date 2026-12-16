@@ -16,11 +16,13 @@ export interface ChatRenderOptions {
   readonly messages?: readonly ChatMessage[];
   readonly milestone?: string;
   readonly streamText?: string;
+  readonly turnActive?: boolean;
 }
 
 export interface ChatViewCallbacks {
   readonly onPromptSubmitted?: (prompt: string) => void | Promise<void>;
   readonly onCompactRequested?: () => void | Promise<void>;
+  readonly onCancelRequested?: () => void | Promise<void>;
 }
 
 const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
@@ -52,6 +54,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
   private view: WebviewView | undefined;
   private latestMilestone = "Ready. Type a prompt or use /compact to summarize context.";
   private streamBuffer = "";
+  private turnActive = false;
 
   constructor(vscode: VscodeApi, callbacks: ChatViewCallbacks = {}) {
     this.vscode = vscode;
@@ -123,6 +126,28 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     return this.streamBuffer;
   }
 
+  isTurnActive(): boolean {
+    return this.turnActive;
+  }
+
+  setTurnActive(active: boolean): void {
+    this.turnActive = active;
+    if (this.view) {
+      void this.view.webview.postMessage({
+        type: "turnState",
+        active,
+      });
+    }
+  }
+
+  async cancelTurn(): Promise<void> {
+    if (this.callbacks.onCancelRequested) {
+      await this.callbacks.onCancelRequested();
+    } else {
+      await this.vscode.commands.executeCommand("koality.cancelTurn");
+    }
+  }
+
   async submitPrompt(text: string): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) {
@@ -173,6 +198,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       messages: this.messages,
       milestone: this.latestMilestone,
       streamText: this.streamBuffer,
+      turnActive: this.turnActive,
     });
   }
 
@@ -181,6 +207,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     const messages = options.messages ?? this.messages;
     const milestone = options.milestone ?? this.latestMilestone;
     const streamText = options.streamText ?? this.streamBuffer;
+    const turnActive = options.turnActive ?? this.turnActive;
 
     const renderedMessages = messages
       .map(
@@ -308,6 +335,11 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       align-items: center;
       gap: 8px;
     }
+    .composer-buttons {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
     button {
       cursor: pointer;
       border-radius: 4px;
@@ -315,6 +347,10 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       padding: 6px 12px;
       font-size: 12px;
       font-weight: 500;
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
     }
     .btn-primary {
       background: var(--vscode-button-background, #0e639c);
@@ -347,7 +383,10 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     <textarea id="prompt-input" name="prompt" placeholder="Ask Koality Harness or enter a slash command..."></textarea>
     <div class="composer-actions">
       <span class="milestone-hint" aria-hidden="true">${escapeHtml(milestone)}</span>
-      <button type="submit" id="send-btn" class="btn-primary">Send</button>
+      <div class="composer-buttons">
+        <button type="button" id="cancel-btn" class="btn-secondary"${turnActive ? "" : " disabled"}>Stop</button>
+        <button type="submit" id="send-btn" class="btn-primary">Send</button>
+      </div>
     </div>
   </form>
 
@@ -357,9 +396,11 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       const form = document.getElementById("composer-form");
       const input = document.getElementById("prompt-input");
       const compactBtn = document.getElementById("compact-btn");
+      const cancelBtn = document.getElementById("cancel-btn");
       const transcript = document.getElementById("transcript");
       const streamOutput = document.getElementById("stream-output");
       const milestoneRegion = document.getElementById("status-milestones");
+      const milestoneHint = document.querySelector(".milestone-hint");
 
       function appendMessageNode(role, content) {
         const article = document.createElement("article");
@@ -387,9 +428,10 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
               vscode.postMessage({ type: "compact" });
             }
           } else {
-            appendMessageNode("user", text);
             if (vscode) {
               vscode.postMessage({ type: "prompt", text: text });
+            } else {
+              appendMessageNode("user", text);
             }
           }
           input.value = "";
@@ -400,6 +442,17 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
         compactBtn.addEventListener("click", function () {
           if (vscode) {
             vscode.postMessage({ type: "compact" });
+          }
+        });
+      }
+
+      if (cancelBtn) {
+        cancelBtn.addEventListener("click", function () {
+          if (cancelBtn.disabled) {
+            return;
+          }
+          if (vscode) {
+            vscode.postMessage({ type: "cancel" });
           }
         });
       }
@@ -418,8 +471,15 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
               appendMessageNode(String(item.role || "assistant"), item.content);
             }
           }
-        } else if (msg.type === "milestone" && typeof msg.text === "string" && milestoneRegion) {
-          milestoneRegion.textContent = msg.text;
+        } else if (msg.type === "milestone" && typeof msg.text === "string") {
+          if (milestoneRegion) {
+            milestoneRegion.textContent = msg.text;
+          }
+          if (milestoneHint) {
+            milestoneHint.textContent = msg.text;
+          }
+        } else if (msg.type === "turnState" && typeof msg.active === "boolean" && cancelBtn) {
+          cancelBtn.disabled = !msg.active;
         } else if (msg.type === "streamChunk" && typeof msg.chunk === "string" && streamOutput) {
           streamOutput.textContent += msg.chunk;
         } else if (msg.type === "streamClear" && streamOutput) {
@@ -443,6 +503,10 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       } else {
         await this.vscode.commands.executeCommand("koality.compactSession");
       }
+      return;
+    }
+    if (msg.type === "cancel") {
+      await this.cancelTurn();
       return;
     }
     if (msg.type === "prompt" && typeof msg.text === "string") {

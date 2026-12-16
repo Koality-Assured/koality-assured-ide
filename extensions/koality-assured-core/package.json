@@ -77,6 +77,10 @@
       {
         "command": "koality.refreshWorktrees",
         "title": "Koality: Refresh Worktrees & Claims"
+      },
+      {
+        "command": "koality.cancelTurn",
+        "title": "Koality: Cancel Active Agent Turn"
       }
     ],
     "configuration": {
