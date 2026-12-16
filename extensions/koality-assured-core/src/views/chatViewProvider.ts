@@ -98,6 +98,44 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     }
   }
 
+  replaceMessages(messages: readonly ChatMessage[]): void {
+    this.messages.length = 0;
+    for (const msg of messages) {
+      this.messages.push({ role: msg.role, content: msg.content });
+    }
+    if (this.view) {
+      void this.view.webview.postMessage({
+        type: "replaceMessages",
+        messages: this.messages.map((msg) => ({ role: msg.role, content: msg.content })),
+      });
+    }
+  }
+
+  getMessages(): readonly ChatMessage[] {
+    return this.messages.map((msg) => ({ role: msg.role, content: msg.content }));
+  }
+
+  getLatestMilestone(): string {
+    return this.latestMilestone;
+  }
+
+  getStreamBuffer(): string {
+    return this.streamBuffer;
+  }
+
+  async submitPrompt(text: string): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return;
+    }
+    this.appendMessage("user", trimmed);
+    if (this.callbacks.onPromptSubmitted) {
+      await this.callbacks.onPromptSubmitted(trimmed);
+    } else {
+      this.postMilestone("Prompt queued for Koality Harness.");
+    }
+  }
+
   postMilestone(text: string): void {
     this.latestMilestone = text;
     if (this.view) {
@@ -373,6 +411,13 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
         }
         if (msg.type === "message" && typeof msg.content === "string") {
           appendMessageNode(String(msg.role || "assistant"), msg.content);
+        } else if (msg.type === "replaceMessages" && Array.isArray(msg.messages) && transcript) {
+          transcript.textContent = "";
+          for (const item of msg.messages) {
+            if (item && typeof item.content === "string") {
+              appendMessageNode(String(item.role || "assistant"), item.content);
+            }
+          }
         } else if (msg.type === "milestone" && typeof msg.text === "string" && milestoneRegion) {
           milestoneRegion.textContent = msg.text;
         } else if (msg.type === "streamChunk" && typeof msg.chunk === "string" && streamOutput) {
@@ -401,16 +446,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       return;
     }
     if (msg.type === "prompt" && typeof msg.text === "string") {
-      const trimmed = msg.text.trim();
-      if (!trimmed) {
-        return;
-      }
-      this.appendMessage("user", trimmed);
-      if (this.callbacks.onPromptSubmitted) {
-        await this.callbacks.onPromptSubmitted(trimmed);
-      } else {
-        this.postMilestone("Prompt queued for Koality Harness.");
-      }
+      await this.submitPrompt(msg.text);
     }
   }
 
