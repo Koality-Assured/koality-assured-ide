@@ -1,0 +1,461 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import process from "node:process";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  AcpRequestTimeoutError,
+  HarnessAgentHostService,
+} from "../extensions/koality-assured-core/src/acp/harnessAgentHostService.ts";
+import {
+  buildScrubbedEnv,
+  killProcessTree,
+  resolveSafeBinaryPath,
+} from "../extensions/koality-assured-core/src/acp/processTree.ts";
+import {
+  createNdjsonLineParser,
+  encodeJsonRpcMessage,
+  NdjsonFrameError,
+} from "../extensions/koality-assured-core/src/acp/protocol.ts";
+
+const repoRoot = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+);
+const mockAgentPath = path.join(
+  repoRoot,
+  "tests",
+  "fixtures",
+  "mock-acp-agent.mjs",
+);
+
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === "EPERM";
+  }
+}
+
+test("resolveSafeBinaryPath validates absolute, PATH, and rejects relative or missing binaries", () => {
+  assert.equal(
+    resolveSafeBinaryPath(process.execPath),
+    path.normalize(process.execPath),
+  );
+
+  assert.throws(() => resolveSafeBinaryPath(""), /non-empty/);
+  assert.throws(() => resolveSafeBinaryPath("   "), /non-empty/);
+  assert.throws(() => resolveSafeBinaryPath("./mock-agent"), /Relative/);
+  assert.throws(() => resolveSafeBinaryPath("../mock-agent"), /Relative/);
+  assert.throws(() => resolveSafeBinaryPath("bin/mock-agent"), /Relative/);
+  assert.throws(() => resolveSafeBinaryPath(os.tmpdir()), /executable file/);
+
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "acp-bin-test-"));
+  try {
+    const exeName = process.platform === "win32" ? "fake-harness.exe" : "fake-harness";
+    const fakeBin = path.join(tempDir, exeName);
+    writeFileSync(fakeBin, "binary-placeholder", "utf8");
+    if (process.platform !== "win32") {
+      chmodSync(fakeBin, 0o755);
+    }
+
+    const untrustedAndTrustedPath = [".", "./local", tempDir].join(
+      path.delimiter,
+    );
+    const resolved = resolveSafeBinaryPath(
+      "fake-harness",
+      untrustedAndTrustedPath,
+    );
+    assert.equal(resolved, path.normalize(fakeBin));
+
+    assert.throws(
+      () => resolveSafeBinaryPath("missing-binary-xyz", tempDir),
+      /not found/,
+    );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("buildScrubbedEnv strips ambient secrets unless allowlisted and sets Windows CWD guard", () => {
+  const fakeSourceEnv = {
+    PATH: "/usr/bin",
+    HOME: "/home/tester",
+    USERPROFILE: "C:\\Users\\tester",
+    TMP: "/tmp",
+    TEMP: "/tmp",
+    SystemRoot: "C:\\Windows",
+    COMSPEC: "C:\\Windows\\System32\\cmd.exe",
+    HARNESS_STATE_DB: "/tmp/state.db",
+    ANTHROPIC_API_KEY: "sk-ant-secret",
+    OPENAI_API_KEY: "sk-openai-secret",
+    GEMINI_API_KEY: "gemini-secret",
+    AWS_SECRET_ACCESS_KEY: "aws-secret",
+    GITHUB_TOKEN: "ghp_secret",
+    UNRELATED_AMBIENT_VAR: "should-not-leak",
+  };
+
+  const scrubbed = buildScrubbedEnv(
+    { CUSTOM_AGENT_FLAG: "1" },
+    ["GEMINI_API_KEY"],
+    fakeSourceEnv,
+  );
+
+  assert.equal(scrubbed.PATH, "/usr/bin");
+  assert.equal(scrubbed.HARNESS_STATE_DB, "/tmp/state.db");
+  assert.equal(scrubbed.CUSTOM_AGENT_FLAG, "1");
+  assert.equal(scrubbed.GEMINI_API_KEY, "gemini-secret");
+
+  assert.equal(scrubbed.ANTHROPIC_API_KEY, undefined);
+  assert.equal(scrubbed.OPENAI_API_KEY, undefined);
+  assert.equal(scrubbed.AWS_SECRET_ACCESS_KEY, undefined);
+  assert.equal(scrubbed.GITHUB_TOKEN, undefined);
+  assert.equal(scrubbed.UNRELATED_AMBIENT_VAR, undefined);
+
+  if (process.platform === "win32") {
+    assert.equal(scrubbed.NoDefaultCurrentDirectoryInExePath, "1");
+  }
+});
+
+test("killProcessTree validates PID and terminates spawned process tree", async () => {
+  await assert.rejects(
+    () =>
+      killProcessTree({
+        pid: 0,
+        exitCode: null,
+        signalCode: null,
+        kill: () => false,
+        once: () => undefined,
+        off: () => undefined,
+      }),
+    /Invalid child process PID/,
+  );
+  await assert.rejects(
+    () =>
+      killProcessTree({
+        pid: -42,
+        exitCode: null,
+        signalCode: null,
+        kill: () => false,
+        once: () => undefined,
+        off: () => undefined,
+      }),
+    /Invalid child process PID/,
+  );
+
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    shell: false,
+    detached: process.platform !== "win32",
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  const childPid = child.pid;
+  assert.ok(typeof childPid === "number" && childPid > 0);
+
+  await killProcessTree(child, 500);
+  assert.equal(isPidAlive(childPid), false);
+});
+
+test("NDJSON parser handles chunking, malformed JSON, and oversized frames safely", () => {
+  const messages = [];
+  const errors = [];
+  const parser = createNdjsonLineParser({
+    maxFrameBytes: 128,
+    onMessage: (msg) => messages.push(msg),
+    onError: (err) => errors.push(err),
+  });
+
+  const valid1 = encodeJsonRpcMessage({
+    jsonrpc: "2.0",
+    id: 1,
+    result: { ok: true },
+  });
+  assert.equal(valid1.endsWith("\n"), true);
+  assert.equal(valid1.slice(0, -1).includes("\n"), false);
+
+  // Split a frame across two pushes + include malformed JSON + valid frame after
+  const half = Math.floor(valid1.length / 2);
+  parser.push(valid1.slice(0, half));
+  parser.push(`${valid1.slice(half)}\r\n{bad json\n`);
+
+  // Oversized frame (>128 bytes) followed by recovery valid frame
+  const oversized = `{"jsonrpc":"2.0","id":9,"result":"${"x".repeat(200)}"}\n`;
+  const valid2 = encodeJsonRpcMessage({
+    jsonrpc: "2.0",
+    id: 2,
+    result: { recovered: true },
+  });
+  parser.push(oversized + valid2);
+
+  // Chunk-split oversized frame without newline in first chunk, then newline + valid3
+  const valid3 = encodeJsonRpcMessage({
+    jsonrpc: "2.0",
+    id: 3,
+    result: { recoveredAfterSplit: true },
+  });
+  parser.push(`{"jsonrpc":"2.0","id":10,"result":"${"y".repeat(160)}`);
+  parser.push(`${"z".repeat(40)}"}\n${valid3}`);
+  parser.flush();
+
+  assert.equal(messages.length, 3);
+  assert.deepEqual(messages[0], { jsonrpc: "2.0", id: 1, result: { ok: true } });
+  assert.deepEqual(messages[1], {
+    jsonrpc: "2.0",
+    id: 2,
+    result: { recovered: true },
+  });
+  assert.deepEqual(messages[2], {
+    jsonrpc: "2.0",
+    id: 3,
+    result: { recoveredAfterSplit: true },
+  });
+
+  assert.equal(errors.length, 3);
+  assert.ok(errors[0] instanceof NdjsonFrameError);
+  assert.equal(errors[0].code, "MALFORMED_JSON");
+  assert.ok(errors[1] instanceof NdjsonFrameError);
+  assert.equal(errors[1].code, "FRAME_TOO_LARGE");
+  assert.ok(errors[2] instanceof NdjsonFrameError);
+  assert.equal(errors[2].code, "FRAME_TOO_LARGE");
+});
+
+test("HarnessAgentHostService completes full ACP v1 handshake, streaming, permissions, and env scrubbing", async () => {
+  const prevSecret = process.env.ANTHROPIC_API_KEY;
+  process.env.ANTHROPIC_API_KEY = "sk-ant-ambient-leak-check";
+
+  let nextDecision = "allow_once";
+  const permissionRequests = [];
+  const updates = [];
+
+  const host = new HarnessAgentHostService({
+    command: process.execPath,
+    args: [mockAgentPath],
+    cwd: repoRoot,
+    env: { HARNESS_STATE_DB: path.join(repoRoot, "tmp-state.db") },
+    onPermissionRequest: async (params) => {
+      permissionRequests.push(params);
+      return nextDecision;
+    },
+  });
+
+  host.on("sessionUpdate", (evt) => updates.push(evt));
+
+  try {
+    await host.start();
+    assert.equal(host.isRunning, true);
+
+    const init = await host.initialize();
+    assert.equal(init.protocolVersion, 1);
+    assert.equal(init.agentInfo?.name, "mock-acp-agent");
+    assert.equal(init.agentCapabilities?.loadSession, true);
+
+    const { sessionId } = await host.newSession(repoRoot, []);
+    assert.ok(sessionId.startsWith("sess-"));
+
+    // Turn 1: standard streaming with thought, plan, tool_call, tool_call_update, message
+    const turn1 = await host.prompt(sessionId, "hello world");
+    assert.equal(turn1.stopReason, "end_turn");
+
+    const turn1Types = updates.map((u) => u.update.sessionUpdate);
+    assert.ok(turn1Types.includes("agent_thought_chunk"));
+    assert.ok(turn1Types.includes("plan_update"));
+    assert.ok(turn1Types.includes("tool_call"));
+    assert.ok(turn1Types.includes("tool_call_update"));
+    assert.ok(turn1Types.includes("agent_message_chunk"));
+
+    // Turn 2: permission approval
+    updates.length = 0;
+    nextDecision = "allow_once";
+    const turn2 = await host.prompt(sessionId, "[request-permission] approve");
+    assert.equal(turn2.stopReason, "end_turn");
+    assert.equal(permissionRequests.length, 1);
+    const toolUpdate2 = updates.find(
+      (u) => u.update.sessionUpdate === "tool_call_update",
+    );
+    assert.equal(toolUpdate2?.update.status, "completed");
+    const msg2 = updates.find(
+      (u) => u.update.sessionUpdate === "agent_message_chunk",
+    );
+    assert.equal(msg2?.update.content?.text, "permission:allow_once");
+
+    // Turn 3: permission denial
+    updates.length = 0;
+    nextDecision = "deny";
+    const turn3 = await host.prompt(sessionId, "[request-permission] deny");
+    assert.equal(turn3.stopReason, "end_turn");
+    assert.equal(permissionRequests.length, 2);
+    const toolUpdate3 = updates.find(
+      (u) => u.update.sessionUpdate === "tool_call_update",
+    );
+    assert.equal(toolUpdate3?.update.status, "failed");
+    const msg3 = updates.find(
+      (u) => u.update.sessionUpdate === "agent_message_chunk",
+    );
+    assert.equal(msg3?.update.content?.text, "permission:deny");
+
+    // Turn 4: verify child process env was scrubbed
+    updates.length = 0;
+    const envTurn = await host.prompt(sessionId, "[check-env]");
+    assert.equal(envTurn.stopReason, "end_turn");
+    const envMsg = updates.find(
+      (u) => u.update.sessionUpdate === "agent_message_chunk",
+    );
+    const parsedEnv = JSON.parse(envMsg?.update.content?.text ?? "{}");
+    assert.equal(parsedEnv.envKeys.includes("ANTHROPIC_API_KEY"), false);
+    assert.equal(
+      parsedEnv.harnessStateDb,
+      path.join(repoRoot, "tmp-state.db"),
+    );
+    if (process.platform === "win32") {
+      assert.equal(parsedEnv.noDefaultCwd, "1");
+    }
+
+    await host.closeSession(sessionId);
+  } finally {
+    await host.stop();
+    if (prevSecret === undefined) {
+      delete process.env.ANTHROPIC_API_KEY;
+    } else {
+      process.env.ANTHROPIC_API_KEY = prevSecret;
+    }
+  }
+});
+
+test("HarnessAgentHostService supports mid-turn session/cancel", async () => {
+  const host = new HarnessAgentHostService({
+    command: process.execPath,
+    args: [mockAgentPath],
+    cwd: repoRoot,
+  });
+
+  let thoughtSeenResolve;
+  const thoughtSeen = new Promise((resolve) => {
+    thoughtSeenResolve = resolve;
+  });
+
+  host.on("sessionUpdate", (evt) => {
+    if (evt.update.sessionUpdate === "agent_thought_chunk") {
+      thoughtSeenResolve();
+    }
+  });
+
+  try {
+    await host.start();
+    await host.initialize();
+    const { sessionId } = await host.newSession(repoRoot);
+
+    const promptPromise = host.prompt(sessionId, "[slow-turn]");
+    await thoughtSeen;
+    await host.cancel(sessionId);
+
+    const result = await promptPromise;
+    assert.equal(result.stopReason, "cancelled");
+  } finally {
+    await host.stop();
+  }
+});
+
+test("HarnessAgentHostService replays history on session/load and tears down cleanly on stop()", async () => {
+  const host = new HarnessAgentHostService({
+    command: process.execPath,
+    args: [mockAgentPath],
+    cwd: repoRoot,
+  });
+
+  const replayed = [];
+  const exits = [];
+  host.on("sessionUpdate", (evt) => replayed.push(evt));
+  host.on("exit", (info) => exits.push(info));
+
+  await host.start();
+  const spawnedPid = host.pid;
+  assert.ok(typeof spawnedPid === "number" && spawnedPid > 0);
+
+  await host.initialize();
+  await host.loadSession("seeded-session", repoRoot);
+
+  assert.equal(replayed.length, 2);
+  assert.equal(replayed[0].update.sessionUpdate, "user_message_chunk");
+  assert.equal(replayed[0].update.content.text, "previous question");
+  assert.equal(replayed[1].update.sessionUpdate, "agent_message_chunk");
+  assert.equal(replayed[1].update.content.text, "previous answer");
+
+  await host.closeSession("seeded-session");
+  await host.stop();
+
+  assert.equal(host.isRunning, false);
+  assert.equal(isPidAlive(spawnedPid), false);
+  assert.equal(exits.length, 1);
+});
+
+test("HarnessAgentHostService survives malformed JSON lines and rejects pending requests on sudden child crash", async () => {
+  const host = new HarnessAgentHostService({
+    command: process.execPath,
+    args: [mockAgentPath],
+    cwd: repoRoot,
+  });
+
+  const errors = [];
+  const exits = [];
+  const updates = [];
+  host.on("error", (err) => errors.push(err));
+  host.on("exit", (info) => exits.push(info));
+  host.on("sessionUpdate", (evt) => updates.push(evt));
+
+  try {
+    await host.start();
+    await host.initialize();
+    const { sessionId } = await host.newSession(repoRoot);
+
+    const malformedTurn = await host.prompt(sessionId, "[malformed-line]");
+    assert.equal(malformedTurn.stopReason, "end_turn");
+    assert.ok(
+      errors.some(
+        (e) => e instanceof NdjsonFrameError && e.code === "MALFORMED_JSON",
+      ),
+    );
+    assert.ok(
+      updates.some(
+        (u) =>
+          u.update.sessionUpdate === "agent_message_chunk" &&
+          u.update.content?.text === "recovered after malformed line",
+      ),
+    );
+
+    await assert.rejects(
+      () => host.prompt(sessionId, "[crash]"),
+      /exited unexpectedly/,
+    );
+    assert.equal(exits.length, 1);
+    assert.equal(exits[0].code, 42);
+    assert.equal(host.isRunning, false);
+  } finally {
+    await host.stop();
+  }
+});
+
+test("HarnessAgentHostService rejects hung requests after requestTimeoutMs", async () => {
+  const host = new HarnessAgentHostService({
+    command: process.execPath,
+    args: [mockAgentPath],
+    cwd: repoRoot,
+    requestTimeoutMs: 150,
+  });
+
+  try {
+    await host.start();
+    await host.initialize();
+    const { sessionId } = await host.newSession(repoRoot);
+
+    await assert.rejects(
+      () => host.prompt(sessionId, "[hang]"),
+      (err) => err instanceof AcpRequestTimeoutError,
+    );
+  } finally {
+    await host.stop();
+  }
+});
