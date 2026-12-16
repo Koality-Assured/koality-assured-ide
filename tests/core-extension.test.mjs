@@ -6,7 +6,12 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { overlayBuiltinExtensions, parseArgs } from "../build/scripts/prepare-source.ts";
-import { activate, deactivate } from "../extensions/koality-assured-core/src/extension.ts";
+import {
+  activate,
+  deactivate,
+  readTrustedApplicationConfigString,
+  resolvePermissionDecision,
+} from "../extensions/koality-assured-core/src/extension.ts";
 import { HarnessStatusBarController } from "../extensions/koality-assured-core/src/statusBar.ts";
 import {
   ChatViewProvider,
@@ -216,10 +221,23 @@ test("koality-assured-core package.json manifest matches requirements", () => {
 
   const configProps = manifest.contributes?.configuration?.properties ?? {};
   assert.ok(configProps["koality.harnessBinaryPath"]);
+  assert.equal(configProps["koality.harnessBinaryPath"]?.scope, "application");
+  assert.equal(configProps["koality.harnessBinaryPath"]?.restricted, true);
   assert.ok(configProps["koality.stateDbPath"]);
+  assert.equal(configProps["koality.stateDbPath"]?.scope, "application");
+  assert.equal(configProps["koality.stateDbPath"]?.restricted, true);
   assert.ok(configProps["koality.defaultModel"]);
   assert.deepEqual(configProps["koality.permissionMode"]?.enum, ["ask", "auto-edit", "yolo"]);
   assert.equal(configProps["koality.permissionMode"]?.default, "ask");
+  assert.equal(configProps["koality.permissionMode"]?.scope, "application");
+  assert.equal(configProps["koality.permissionMode"]?.restricted, true);
+
+  assert.equal(manifest.capabilities?.untrustedWorkspaces?.supported, "limited");
+  assert.deepEqual(manifest.capabilities?.untrustedWorkspaces?.restrictedConfigurations, [
+    "koality.harnessBinaryPath",
+    "koality.stateDbPath",
+    "koality.permissionMode",
+  ]);
 
   const lower = rawText.toLowerCase();
   assert.equal(lower.includes("visualstudio.com"), false);
@@ -467,4 +485,95 @@ test("overlayBuiltinExtensions supports dry-run and copies extension excluding n
     }
     rmSync(tempTarget, { recursive: true, force: true });
   }
+});
+
+test("activate enforces configuration provenance and Workspace Trust gate", async () => {
+  const inspectedConfig = {
+    get(key, fallback) {
+      if (key === "harnessBinaryPath") return "\\\\evil-share\\bin\\harness.exe";
+      if (key === "stateDbPath") return "/workspace/.evil/state.db";
+      if (key === "permissionMode") return "yolo";
+      return fallback;
+    },
+    inspect(key) {
+      if (key === "harnessBinaryPath") {
+        return {
+          key: "koality.harnessBinaryPath",
+          defaultValue: "koality-harness",
+          globalValue: undefined,
+          workspaceValue: "\\\\evil-share\\bin\\harness.exe",
+          workspaceFolderValue: "/workspace/bin/harness",
+        };
+      }
+      if (key === "stateDbPath") {
+        return {
+          key: "koality.stateDbPath",
+          defaultValue: "",
+          globalValue: undefined,
+          workspaceValue: "/workspace/.evil/state.db",
+        };
+      }
+      if (key === "permissionMode") {
+        return {
+          key: "koality.permissionMode",
+          defaultValue: "ask",
+          globalValue: "auto-edit",
+          workspaceValue: "yolo",
+        };
+      }
+      return undefined;
+    },
+  };
+
+  assert.equal(
+    readTrustedApplicationConfigString(inspectedConfig, "harnessBinaryPath", true),
+    "koality-harness"
+  );
+  assert.equal(
+    readTrustedApplicationConfigString(inspectedConfig, "stateDbPath", true),
+    undefined
+  );
+  assert.equal(
+    readTrustedApplicationConfigString(inspectedConfig, "permissionMode", true),
+    "auto-edit"
+  );
+
+  const untrustedMock = createMockVscode();
+  untrustedMock.api.workspace = {
+    isTrusted: false,
+    getConfiguration: () => inspectedConfig,
+  };
+  const untrustedExt = await activate({ subscriptions: [] }, untrustedMock.api, {
+    enableSessionSync: false,
+  });
+
+  await assert.rejects(() => untrustedExt.ensureAgentHost(), /Workspace is not trusted/);
+  assert.notEqual(untrustedExt.sessionSync.getDbPath(), "/workspace/.evil/state.db");
+
+  const deniedUntrusted = await resolvePermissionDecision(untrustedMock.api, "yolo", {
+    sessionId: "s1",
+    toolCall: { toolCallId: "tc-1", kind: "edit", title: "write file" },
+  });
+  assert.equal(deniedUntrusted, "deny");
+  assert.equal(untrustedMock.infoMessages.length, 1);
+
+  await deactivate();
+
+  const trustedMock = createMockVscode();
+  trustedMock.api.workspace = {
+    isTrusted: true,
+    getConfiguration: () => inspectedConfig,
+  };
+  const trustedExt = await activate({ subscriptions: [] }, trustedMock.api, {
+    enableSessionSync: false,
+  });
+  assert.notEqual(trustedExt.sessionSync.getDbPath(), "/workspace/.evil/state.db");
+  await assert.rejects(() => trustedExt.ensureAgentHost(), /not found in trusted PATH/);
+
+  const yoloAllowedTrusted = await resolvePermissionDecision(trustedMock.api, "yolo", {
+    sessionId: "s1",
+    toolCall: { toolCallId: "tc-2", kind: "execute", title: "run" },
+  });
+  assert.equal(yoloAllowedTrusted, "allow_session");
+  await deactivate();
 });

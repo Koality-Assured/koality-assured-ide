@@ -20,6 +20,7 @@ import {
   type Disposable,
   type ExtensionContext,
   type VscodeApi,
+  type WorkspaceConfiguration,
 } from "./vscodeApi.ts";
 
 const DEFAULT_CONTEXT_LIMIT_TOKENS = 128_000;
@@ -95,15 +96,40 @@ function normalizeNonEmptyString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-async function resolvePermissionDecision(
+export function readTrustedApplicationConfigString(
+  config: WorkspaceConfiguration | undefined,
+  key: string,
+  workspaceTrusted: boolean
+): string | undefined {
+  if (!config) {
+    return undefined;
+  }
+  if (typeof config.inspect === "function") {
+    const inspected = config.inspect<unknown>(key);
+    if (!inspected) {
+      return undefined;
+    }
+    return (
+      normalizeNonEmptyString(inspected.globalValue) ??
+      normalizeNonEmptyString(inspected.defaultValue)
+    );
+  }
+  if (!workspaceTrusted) {
+    return undefined;
+  }
+  return normalizeNonEmptyString(config.get<string>(key, ""));
+}
+
+export async function resolvePermissionDecision(
   vscode: VscodeApi,
   permissionMode: string,
   params: AcpPermissionRequestParams
 ): Promise<AcpPermissionDecision> {
-  if (permissionMode === "yolo") {
+  const workspaceTrusted = vscode.workspace?.isTrusted === true;
+  if (workspaceTrusted && permissionMode === "yolo") {
     return "allow_session";
   }
-  if (permissionMode === "auto-edit" && params.toolCall?.kind === "edit") {
+  if (workspaceTrusted && permissionMode === "auto-edit" && params.toolCall?.kind === "edit") {
     return "allow_once";
   }
 
@@ -135,13 +161,27 @@ export async function activate(
 ): Promise<ActivatedExtension> {
   const vscode = await resolveVscodeApi(vscodeOverride);
   const koalityConfig = vscode.workspace?.getConfiguration("koality");
+  let workspaceTrusted = vscode.workspace?.isTrusted === true;
+
+  if (vscode.workspace?.onDidGrantWorkspaceTrust) {
+    trackDisposable(
+      context,
+      vscode.workspace.onDidGrantWorkspaceTrust(() => {
+        workspaceTrusted = true;
+      })
+    );
+  }
 
   const resolvedStateDbPath =
     normalizeNonEmptyString(options.stateDbPath) ??
-    normalizeNonEmptyString(koalityConfig?.get<string>("stateDbPath", ""));
+    (workspaceTrusted
+      ? readTrustedApplicationConfigString(koalityConfig, "stateDbPath", workspaceTrusted)
+      : undefined);
   const resolvedAcpBinary =
     normalizeNonEmptyString(options.acpBinaryPath) ??
-    normalizeNonEmptyString(koalityConfig?.get<string>("harnessBinaryPath", "")) ??
+    (workspaceTrusted
+      ? readTrustedApplicationConfigString(koalityConfig, "harnessBinaryPath", workspaceTrusted)
+      : undefined) ??
     DEFAULT_ACP_BINARY;
   const resolvedAcpArgs = options.acpBinaryArgs ?? DEFAULT_ACP_ARGS;
   const resolvedAcpCwd = normalizeNonEmptyString(options.acpCwd) ?? process.cwd();
@@ -152,8 +192,9 @@ export async function activate(
       ? Math.floor(options.contextLimitTokens)
       : DEFAULT_CONTEXT_LIMIT_TOKENS;
   const enableSessionSync = options.enableSessionSync ?? true;
-  const permissionMode =
-    normalizeNonEmptyString(koalityConfig?.get<string>("permissionMode", "ask")) ?? "ask";
+  const configuredPermissionMode =
+    readTrustedApplicationConfigString(koalityConfig, "permissionMode", workspaceTrusted) ?? "ask";
+  const permissionMode = workspaceTrusted ? configuredPermissionMode : "ask";
 
   const statusBar = trackDisposable(context, new HarnessStatusBarController(vscode));
   statusBar.updateContextUsage(0, contextLimitTokens);
@@ -265,6 +306,11 @@ export async function activate(
   const ensureAgentHost = async (): Promise<HarnessAgentHostService> => {
     if (disposed) {
       throw new Error("Koality core extension has been deactivated");
+    }
+    if (!workspaceTrusted) {
+      throw new Error(
+        "Workspace is not trusted. Grant Workspace Trust before launching Koality Harness ACP."
+      );
     }
     if (agentHost?.isRunning) {
       return agentHost;

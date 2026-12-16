@@ -82,6 +82,45 @@ test("resolveSafeBinaryPath validates absolute, PATH, and rejects relative or mi
   }
 });
 
+test("resolveSafeBinaryPath rejects remote UNC paths as direct arguments and PATH entries", () => {
+  const uncPaths = [
+    "\\\\fileserver\\share\\koality-harness.exe",
+    "//fileserver/share/koality-harness",
+    "\\\\?\\UNC\\fileserver\\share\\koality-harness.exe",
+    "//?/UNC/fileserver/share/koality-harness",
+  ];
+  for (const unc of uncPaths) {
+    assert.throws(() => resolveSafeBinaryPath(unc), /UNC/);
+  }
+
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "acp-unc-path-"));
+  try {
+    const exeName = process.platform === "win32" ? "safe-harness.exe" : "safe-harness";
+    const safeBin = path.join(tempDir, exeName);
+    writeFileSync(safeBin, "binary-placeholder", "utf8");
+    if (process.platform !== "win32") {
+      chmodSync(safeBin, 0o755);
+    }
+
+    assert.throws(
+      () =>
+        resolveSafeBinaryPath(
+          "safe-harness",
+          ["\\\\fileserver\\share", "//fileserver/share"].join(path.delimiter),
+        ),
+      /not found/,
+    );
+
+    const resolved = resolveSafeBinaryPath(
+      "safe-harness",
+      ["\\\\fileserver\\share", "//fileserver/share", tempDir].join(path.delimiter),
+    );
+    assert.equal(resolved, path.normalize(safeBin));
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 test("buildScrubbedEnv strips ambient secrets unless allowlisted and sets Windows CWD guard", () => {
   const fakeSourceEnv = {
     PATH: "/usr/bin",

@@ -51,12 +51,13 @@ function isPidAlive(pid) {
   }
 }
 
-function createMockVscode() {
+function createMockVscode(options = {}) {
   const registeredWebviewViews = new Map();
   const registeredTreeProviders = new Map();
   const registeredCommands = new Map();
   const statusBarItems = [];
   const infoMessages = [];
+  const isTrusted = options.isTrusted ?? true;
 
   class MockEventEmitter {
     #listeners = new Set();
@@ -171,6 +172,19 @@ function createMockVscode() {
           return handler(...args);
         }
         return undefined;
+      },
+    },
+    workspace: {
+      isTrusted,
+      getConfiguration() {
+        return {
+          get(_section, defaultValue) {
+            return defaultValue;
+          },
+          inspect() {
+            return undefined;
+          },
+        };
       },
     },
     EventEmitter: MockEventEmitter,
@@ -454,6 +468,33 @@ test("Missing ACP binary degrades gracefully on prompt submission without crashi
   assert.equal(messages[1].role, "system");
   assert.match(messages[1].content, /unavailable/i);
   assert.match(ext.chatViewProvider.getLatestMilestone(), /unavailable/i);
+
+  await deactivate();
+});
+
+test("Untrusted workspace blocks spawning ACP host on prompt submission", async (t) => {
+  const mock = createMockVscode({ isTrusted: false });
+  const context = { subscriptions: [] };
+
+  t.after(async () => {
+    await deactivate();
+  });
+
+  const ext = await activate(context, mock.api, {
+    enableSessionSync: false,
+    acpBinaryPath: process.execPath,
+    acpBinaryArgs: [mockAgentPath],
+    acpCwd: repoRoot,
+  });
+
+  await ext.chatViewProvider.submitPrompt("attempt untrusted run");
+  assert.equal(ext.agentHost, undefined);
+
+  const messages = ext.chatViewProvider.getMessages();
+  assert.equal(messages[0].role, "user");
+  assert.equal(messages[1].role, "system");
+  assert.match(messages[1].content, /Workspace is not trusted/);
+  assert.match(ext.chatViewProvider.getLatestMilestone(), /Workspace is not trusted/);
 
   await deactivate();
 });

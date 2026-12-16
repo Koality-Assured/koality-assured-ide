@@ -71,6 +71,10 @@ function isWindowsBatchShim(target: string): boolean {
   return WINDOWS_BATCH_SHIM_EXTENSIONS.has(path.extname(target).toLowerCase());
 }
 
+export function isUncPath(target: string): boolean {
+  return /^[\\/]{2}/.test(target);
+}
+
 function hasRelativeSegment(target: string): boolean {
   const segments = target.split(/[\\/]+/);
   return segments.some((segment) => segment === "." || segment === "..");
@@ -134,6 +138,9 @@ export function resolveSafeBinaryPath(
   if (binaryNameOrPath.includes("\0")) {
     throw new Error("Binary name or path contains a null byte");
   }
+  if (isUncPath(binaryNameOrPath)) {
+    throw new Error(`Remote UNC binary paths are not allowed: ${binaryNameOrPath}`);
+  }
   if (hasRelativeSegment(binaryNameOrPath)) {
     throw new Error(
       `Relative path segments are not allowed in binary path: ${binaryNameOrPath}`,
@@ -181,7 +188,12 @@ export function resolveSafeBinaryPath(
 
   for (const rawDir of pathDirs) {
     const dir = rawDir.trim();
-    if (dir.length === 0 || !path.isAbsolute(dir) || hasRelativeSegment(dir)) {
+    if (
+      dir.length === 0 ||
+      isUncPath(dir) ||
+      !path.isAbsolute(dir) ||
+      hasRelativeSegment(dir)
+    ) {
       continue;
     }
     for (const candidateName of candidates) {
@@ -360,7 +372,7 @@ export function resolveTrustedWindowsTaskkillPath(
   ) {
     throw new Error("SystemRoot environment variable is missing or invalid");
   }
-  if (systemRoot.startsWith("\\\\") || systemRoot.startsWith("//")) {
+  if (isUncPath(systemRoot)) {
     throw new Error(`SystemRoot must not be a UNC path: ${systemRoot}`);
   }
   if (hasRelativeSegment(systemRoot)) {
