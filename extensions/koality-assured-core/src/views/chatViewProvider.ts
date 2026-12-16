@@ -20,6 +20,10 @@ export interface ChatRenderOptions {
 }
 
 export interface ChatViewCallbacks {
+  /**
+   * Invoked when a non-empty prompt is submitted. When provided, the callback
+   * owns appending the user message to the transcript upon dispatch.
+   */
   readonly onPromptSubmitted?: (prompt: string) => void | Promise<void>;
   readonly onCompactRequested?: () => void | Promise<void>;
   readonly onCancelRequested?: () => void | Promise<void>;
@@ -51,6 +55,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
   private readonly callbacks: ChatViewCallbacks;
   private readonly messages: ChatMessage[] = [];
   private readonly disposables: Disposable[] = [];
+  private readonly viewDisposables: Disposable[] = [];
   private view: WebviewView | undefined;
   private latestMilestone = "Ready. Type a prompt or use /compact to summarize context.";
   private streamBuffer = "";
@@ -61,10 +66,18 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     this.callbacks = callbacks;
   }
 
+  private disposeViewSubscriptions(): void {
+    while (this.viewDisposables.length > 0) {
+      this.viewDisposables.pop()?.dispose();
+    }
+  }
+
   resolveWebviewView(webviewView: WebviewView): void {
+    this.disposeViewSubscriptions();
     this.view = webviewView;
     webviewView.webview.options = {
       enableScripts: true,
+      localResourceRoots: [],
     };
 
     this.refreshHtml();
@@ -72,15 +85,16 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     const messageSub = webviewView.webview.onDidReceiveMessage((raw) => {
       void this.handleWebviewMessage(raw);
     });
-    this.disposables.push(messageSub);
+    this.viewDisposables.push(messageSub);
 
     if (webviewView.onDidDispose) {
       const disposeSub = webviewView.onDidDispose(() => {
         if (this.view === webviewView) {
           this.view = undefined;
+          this.disposeViewSubscriptions();
         }
       });
-      this.disposables.push(disposeSub);
+      this.viewDisposables.push(disposeSub);
     }
   }
 
@@ -153,10 +167,10 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     if (!trimmed) {
       return;
     }
-    this.appendMessage("user", trimmed);
     if (this.callbacks.onPromptSubmitted) {
       await this.callbacks.onPromptSubmitted(trimmed);
     } else {
+      this.appendMessage("user", trimmed);
       this.postMilestone("Prompt queued for Koality Harness.");
     }
   }
@@ -515,6 +529,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
   }
 
   dispose(): void {
+    this.disposeViewSubscriptions();
     while (this.disposables.length > 0) {
       this.disposables.pop()?.dispose();
     }

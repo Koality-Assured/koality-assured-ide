@@ -366,6 +366,7 @@ test("ChatViewProvider renders strict CSP, accessible regions, focus outline, an
 
   provider.resolveWebviewView(mockWebviewView, {}, { isCancellationRequested: false });
   assert.equal(mockWebviewView.webview.options.enableScripts, true);
+  assert.deepEqual(mockWebviewView.webview.options.localResourceRoots, []);
   assert.match(mockWebviewView.webview.html, /Koality Agent Chat/);
 
   provider.postMilestone("Compacted");
@@ -540,6 +541,44 @@ test("activate enforces configuration provenance and Workspace Trust gate", asyn
     readTrustedApplicationConfigString(inspectedConfig, "permissionMode", true),
     "auto-edit"
   );
+  assert.equal(
+    readTrustedApplicationConfigString(inspectedConfig, "permissionMode", false),
+    "ask"
+  );
+
+  // Config omitting inspect() must fail closed (never call config.get() with workspace overrides)
+  const uninspectedConfig = {
+    get(key) {
+      if (key === "harnessBinaryPath") return "\\\\evil-share\\bin\\harness.exe";
+      if (key === "stateDbPath") return "/workspace/.evil/state.db";
+      if (key === "permissionMode") return "yolo";
+      return undefined;
+    },
+  };
+  assert.equal(
+    readTrustedApplicationConfigString(uninspectedConfig, "harnessBinaryPath", true),
+    undefined
+  );
+  assert.equal(
+    readTrustedApplicationConfigString(uninspectedConfig, "stateDbPath", true),
+    undefined
+  );
+  assert.equal(
+    readTrustedApplicationConfigString(uninspectedConfig, "permissionMode", true),
+    undefined
+  );
+
+  const noInspectMock = createMockVscode();
+  noInspectMock.api.workspace = {
+    isTrusted: true,
+    getConfiguration: () => uninspectedConfig,
+  };
+  const noInspectExt = await activate({ subscriptions: [] }, noInspectMock.api, {
+    enableSessionSync: false,
+  });
+  assert.notEqual(noInspectExt.sessionSync.getDbPath(), "/workspace/.evil/state.db");
+  await assert.rejects(() => noInspectExt.ensureAgentHost(), /not found in trusted PATH/);
+  await deactivate();
 
   const untrustedMock = createMockVscode();
   untrustedMock.api.workspace = {
@@ -552,6 +591,12 @@ test("activate enforces configuration provenance and Workspace Trust gate", asyn
 
   await assert.rejects(() => untrustedExt.ensureAgentHost(), /Workspace is not trusted/);
   assert.notEqual(untrustedExt.sessionSync.getDbPath(), "/workspace/.evil/state.db");
+
+  // Flipping live workspace.isTrusted dynamically must be honored by ensureAgentHost()
+  untrustedMock.api.workspace.isTrusted = true;
+  await assert.rejects(() => untrustedExt.ensureAgentHost(), /not found in trusted PATH/);
+  untrustedMock.api.workspace.isTrusted = false;
+  await assert.rejects(() => untrustedExt.ensureAgentHost(), /Workspace is not trusted/);
 
   const deniedUntrusted = await resolvePermissionDecision(untrustedMock.api, "yolo", {
     sessionId: "s1",
@@ -572,6 +617,10 @@ test("activate enforces configuration provenance and Workspace Trust gate", asyn
   });
   assert.notEqual(trustedExt.sessionSync.getDbPath(), "/workspace/.evil/state.db");
   await assert.rejects(() => trustedExt.ensureAgentHost(), /not found in trusted PATH/);
+
+  trustedMock.api.workspace.isTrusted = false;
+  await assert.rejects(() => trustedExt.ensureAgentHost(), /Workspace is not trusted/);
+  trustedMock.api.workspace.isTrusted = true;
 
   const yoloAllowedTrusted = await resolvePermissionDecision(trustedMock.api, "yolo", {
     sessionId: "s1",
@@ -712,4 +761,89 @@ test("ChatViewProvider webview renders user message once, updates milestone-hint
   provider.setTurnActive(false);
   assert.equal(cancelBtn.disabled, true);
   provider.dispose();
+});
+
+test("ChatViewProvider disposes message/dispose subscriptions on onDidDispose and re-resolve cycles", async () => {
+  const mock = createMockVscode();
+  const submittedPrompts = [];
+  const provider = new ChatViewProvider(mock.api, {
+    onPromptSubmitted: async (prompt) => {
+      submittedPrompts.push(prompt);
+    },
+  });
+
+  function createDisposableWebviewView() {
+    let activeMessageListener = null;
+    let activeDisposeListener = null;
+    let messageSubDisposed = 0;
+    let disposeSubDisposed = 0;
+    const view = {
+      webview: {
+        options: {},
+        html: "",
+        cspSource: "vscode-webview://test",
+        postMessage: () => true,
+        onDidReceiveMessage(listener) {
+          activeMessageListener = listener;
+          return {
+            dispose() {
+              messageSubDisposed += 1;
+              activeMessageListener = null;
+            },
+          };
+        },
+      },
+      onDidDispose(listener) {
+        activeDisposeListener = listener;
+        return {
+          dispose() {
+            disposeSubDisposed += 1;
+            activeDisposeListener = null;
+          },
+        };
+      },
+      emitMessage(msg) {
+        activeMessageListener?.(msg);
+      },
+      triggerDispose() {
+        activeDisposeListener?.();
+      },
+      getCounts() {
+        return { messageSubDisposed, disposeSubDisposed };
+      },
+    };
+    return view;
+  }
+
+  const view1 = createDisposableWebviewView();
+  provider.resolveWebviewView(view1, {}, { isCancellationRequested: false });
+  assert.deepEqual(view1.webview.options.localResourceRoots, []);
+
+  view1.emitMessage({ type: "prompt", text: "from view 1" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(submittedPrompts, ["from view 1"]);
+  // When onPromptSubmitted is provided, submitPrompt delegates append ownership to dispatch
+  assert.equal(provider.getMessages().length, 0);
+
+  // Trigger onDidDispose on view1 -> subscriptions must be disposed
+  view1.triggerDispose();
+  assert.deepEqual(view1.getCounts(), { messageSubDisposed: 1, disposeSubDisposed: 1 });
+  view1.emitMessage({ type: "prompt", text: "stale after dispose" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(submittedPrompts, ["from view 1"]);
+
+  // Re-resolve with view2, then re-resolve directly with view3 without firing onDidDispose
+  const view2 = createDisposableWebviewView();
+  provider.resolveWebviewView(view2, {}, { isCancellationRequested: false });
+  const view3 = createDisposableWebviewView();
+  provider.resolveWebviewView(view3, {}, { isCancellationRequested: false });
+
+  assert.deepEqual(view2.getCounts(), { messageSubDisposed: 1, disposeSubDisposed: 1 });
+  view2.emitMessage({ type: "prompt", text: "stale view2" });
+  view3.emitMessage({ type: "prompt", text: "from view 3" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(submittedPrompts, ["from view 1", "from view 3"]);
+
+  provider.dispose();
+  assert.deepEqual(view3.getCounts(), { messageSubDisposed: 1, disposeSubDisposed: 1 });
 });

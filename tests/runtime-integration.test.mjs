@@ -228,6 +228,32 @@ function attachMockWebview(chatViewProvider) {
 
   chatViewProvider.resolveWebviewView(webviewView, {}, { isCancellationRequested: false });
 
+  function waitForMessageFromIndex(predicate, startIndex, timeoutMs = 4000) {
+    for (let index = startIndex; index < postedMessages.length; index += 1) {
+      const candidate = postedMessages[index];
+      if (predicate(candidate)) {
+        return Promise.resolve(candidate);
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        waiters.delete(onMessage);
+        reject(new Error(`Timed out waiting for webview postMessage after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      function onMessage(msg) {
+        if (!predicate(msg)) {
+          return;
+        }
+        clearTimeout(timer);
+        waiters.delete(onMessage);
+        resolve(msg);
+      }
+
+      waiters.add(onMessage);
+    });
+  }
+
   return {
     postedMessages,
     sendFromWebview(payload) {
@@ -235,27 +261,10 @@ function attachMockWebview(chatViewProvider) {
       messageListener(payload);
     },
     waitForMessage(predicate, timeoutMs = 4000) {
-      const existing = postedMessages.find(predicate);
-      if (existing) {
-        return Promise.resolve(existing);
-      }
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          waiters.delete(onMessage);
-          reject(new Error(`Timed out waiting for webview postMessage after ${timeoutMs}ms`));
-        }, timeoutMs);
-
-        function onMessage(msg) {
-          if (!predicate(msg)) {
-            return;
-          }
-          clearTimeout(timer);
-          waiters.delete(onMessage);
-          resolve(msg);
-        }
-
-        waiters.add(onMessage);
-      });
+      return waitForMessageFromIndex(predicate, 0, timeoutMs);
+    },
+    waitForNewMessage(predicate, timeoutMs = 4000) {
+      return waitForMessageFromIndex(predicate, postedMessages.length, timeoutMs);
     },
   };
 }
@@ -563,6 +572,214 @@ test("Mid-turn cancel sends session/cancel without stopping ACP host and unblock
       ["assistant", "echo:follow up after cancel"],
     ]
   );
+
+  await deactivate();
+});
+
+test("Queued prompts dispatch in strict user/assistant turn order without reordering", async (t) => {
+  const mock = createMockVscode({ isTrusted: true });
+  const context = { subscriptions: [] };
+
+  t.after(async () => {
+    await deactivate();
+  });
+
+  const ext = await activate(context, mock.api, {
+    enableSessionSync: false,
+    acpBinaryPath: process.execPath,
+    acpBinaryArgs: [mockAgentPath],
+    acpCwd: repoRoot,
+  });
+
+  const webview = attachMockWebview(ext.chatViewProvider);
+  let completedTurns = 0;
+  const bothComplete = webview.waitForMessage((msg) => {
+    if (msg.type === "milestone" && msg.text === "Turn complete.") {
+      completedTurns += 1;
+      return completedTurns === 2;
+    }
+    return false;
+  });
+
+  webview.sendFromWebview({ type: "prompt", text: "first turn" });
+  webview.sendFromWebview({ type: "prompt", text: "second turn" });
+
+  await bothComplete;
+
+  assert.deepEqual(
+    ext.chatViewProvider.getMessages().map((m) => [m.role, m.content]),
+    [
+      ["user", "first turn"],
+      ["assistant", "echo:first turn"],
+      ["user", "second turn"],
+      ["assistant", "echo:second turn"],
+    ]
+  );
+
+  await deactivate();
+});
+
+test("Per-turn correlation token prevents late cancel() rejection from resetting a later turn", async (t) => {
+  const mock = createMockVscode({ isTrusted: true });
+  const context = { subscriptions: [] };
+
+  t.after(async () => {
+    await deactivate();
+  });
+
+  const ext = await activate(context, mock.api, {
+    enableSessionSync: false,
+    acpBinaryPath: process.execPath,
+    acpBinaryArgs: [mockAgentPath],
+    acpCwd: repoRoot,
+  });
+
+  const webview = attachMockWebview(ext.chatViewProvider);
+
+  // Establish ACP host/session first so we can wrap host.cancel cleanly
+  const warmupDone = webview.waitForMessage(
+    (msg) => msg.type === "milestone" && msg.text === "Turn complete."
+  );
+  webview.sendFromWebview({ type: "prompt", text: "warmup" });
+  await warmupDone;
+
+  const host = ext.agentHost;
+  assert.ok(host);
+  const origCancel = host.cancel.bind(host);
+
+  let cancelCallCount = 0;
+  let rejectTurn1Cancel;
+  const turn1CancelPromise = new Promise((_, reject) => {
+    rejectTurn1Cancel = reject;
+  });
+  let releaseTurn2Cancel;
+  const turn2CancelGate = new Promise((resolve) => {
+    releaseTurn2Cancel = resolve;
+  });
+
+  host.cancel = async (sessionId) => {
+    cancelCallCount += 1;
+    if (cancelCallCount === 1) {
+      await origCancel(sessionId);
+      return turn1CancelPromise;
+    }
+    await turn2CancelGate;
+    return origCancel(sessionId);
+  };
+
+  // Start Turn 1 ([slow-turn]) and cancel it while its cancel() promise stays pending
+  const turn1Thought = webview.waitForNewMessage(
+    (msg) => msg.type === "milestone" && msg.text === "Thinking: working slowly..."
+  );
+  const turn1Cancelled = webview.waitForNewMessage(
+    (msg) => msg.type === "milestone" && msg.text === "Turn cancelled."
+  );
+
+  webview.sendFromWebview({ type: "prompt", text: "[slow-turn]" });
+  await turn1Thought;
+  const turn1CancelPromiseExec = mock.api.commands.executeCommand("koality.cancelTurn");
+  await turn1Cancelled;
+
+  // Start Turn 2 ([slow-turn]) and initiate cancel on Turn 2
+  const turn2Thought = webview.waitForNewMessage(
+    (msg) => msg.type === "milestone" && msg.text === "Thinking: working slowly..."
+  );
+  webview.sendFromWebview({ type: "prompt", text: "[slow-turn]" });
+  await turn2Thought;
+
+  const turn2Cancelled = webview.waitForNewMessage(
+    (msg) => msg.type === "milestone" && msg.text === "Turn cancelled."
+  );
+  const turn2CancelPromiseExec = mock.api.commands.executeCommand("koality.cancelTurn");
+
+  // Reject Turn 1's stale cancel() promise while Turn 2 is cancelling
+  rejectTurn1Cancel(new Error("late turn 1 cancel failure"));
+  assert.equal(await turn1CancelPromiseExec, false);
+
+  // A duplicate cancel on Turn 2 must still see Turn 2 as already cancelling (not reset!)
+  assert.equal(await mock.api.commands.executeCommand("koality.cancelTurn"), true);
+  assert.equal(cancelCallCount, 2);
+
+  releaseTurn2Cancel();
+  assert.equal(await turn2CancelPromiseExec, true);
+  await turn2Cancelled;
+  assert.equal(ext.chatViewProvider.getLatestMilestone(), "Turn cancelled.");
+
+  await deactivate();
+});
+
+test("Hung-turn and startup cancellation recover cleanly and unblock queued prompts", async (t) => {
+  const mock = createMockVscode({ isTrusted: true });
+  const context = { subscriptions: [] };
+
+  t.after(async () => {
+    await deactivate();
+  });
+
+  const ext = await activate(context, mock.api, {
+    enableSessionSync: false,
+    acpBinaryPath: process.execPath,
+    acpBinaryArgs: [mockAgentPath],
+    acpCwd: repoRoot,
+    cancelGraceTimeoutMs: 100,
+  });
+
+  const webview = attachMockWebview(ext.chatViewProvider);
+
+  // 1. Startup cancel before ACP host initialization completes
+  const startupCancelled = webview.waitForNewMessage(
+    (msg) => msg.type === "milestone" && msg.text === "Turn cancelled."
+  );
+  const startupPromptDone = ext.chatViewProvider.submitPrompt("cancel during startup");
+  const startupCancelResult = await mock.api.commands.executeCommand("koality.cancelTurn");
+  assert.equal(startupCancelResult, true);
+  await startupPromptDone;
+  await startupCancelled;
+  assert.equal(ext.chatViewProvider.isTurnActive(), false);
+  assert.equal(ext.agentHost, undefined);
+
+  // 2. Hung-turn cancel ([hang]) triggers bounded grace stop and unblocks queued prompt
+  const hangRunning = webview.waitForNewMessage(
+    (msg) => msg.type === "milestone" && msg.text === "Running prompt via Koality Harness ACP..."
+  );
+  const hangCancelled = webview.waitForNewMessage(
+    (msg) => msg.type === "milestone" && msg.text === "Turn cancelled."
+  );
+  const afterHangDone = webview.waitForNewMessage(
+    (msg) => msg.type === "milestone" && msg.text === "Turn complete."
+  );
+
+  webview.sendFromWebview({ type: "prompt", text: "[hang]" });
+  await hangRunning;
+  const hungPid = ext.agentHost?.pid;
+  assert.ok(typeof hungPid === "number" && hungPid > 0);
+
+  webview.sendFromWebview({ type: "prompt", text: "after hang" });
+  webview.sendFromWebview({ type: "cancel" });
+
+  await hangCancelled;
+  await afterHangDone;
+
+  assert.equal(ext.chatViewProvider.isTurnActive(), false);
+  assert.equal(isPidAlive(hungPid), false);
+  assert.equal(ext.agentHost?.isRunning, true);
+  assert.notEqual(ext.agentHost?.pid, hungPid);
+  assert.deepEqual(
+    ext.chatViewProvider.getMessages().map((m) => [m.role, m.content]),
+    [
+      ["user", "cancel during startup"],
+      ["user", "[hang]"],
+      ["user", "after hang"],
+      ["assistant", "echo:after hang"],
+    ]
+  );
+
+  // 3. Live Workspace Trust revocation blocks subsequent prompt execution
+  mock.api.workspace.isTrusted = false;
+  await ext.chatViewProvider.submitPrompt("after trust revoked");
+  const msgs = ext.chatViewProvider.getMessages();
+  assert.equal(msgs[msgs.length - 1].role, "system");
+  assert.match(msgs[msgs.length - 1].content, /Workspace is not trusted/);
 
   await deactivate();
 });

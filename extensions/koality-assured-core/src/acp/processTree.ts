@@ -1,6 +1,12 @@
 import { execFile } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import {
+  accessSync,
+  constants as fsConstants,
+  lstatSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
@@ -64,11 +70,26 @@ export const AMBIENT_SECRET_ENV_KEYS: readonly string[] = [
   "DEEPSEEK_API_KEY",
 ];
 
-const WINDOWS_DEFAULT_PATHEXT = [".exe", ".com"] as const;
+const WINDOWS_SAFE_PATHEXT = [".exe", ".com"] as const;
+const WINDOWS_SAFE_PATHEXT_SET = new Set<string>(WINDOWS_SAFE_PATHEXT);
 const WINDOWS_BATCH_SHIM_EXTENSIONS = new Set([".bat", ".cmd"]);
 
-function isWindowsBatchShim(target: string): boolean {
-  return WINDOWS_BATCH_SHIM_EXTENSIONS.has(path.extname(target).toLowerCase());
+function getPathModule(
+  platform: NodeJS.Platform,
+): typeof path.posix | typeof path.win32 {
+  return platform === "win32" ? path.win32 : path.posix;
+}
+
+function isWindowsBatchShim(
+  target: string,
+  pathImpl: typeof path.posix | typeof path.win32,
+  platform: NodeJS.Platform,
+): boolean {
+  const normalizedTarget =
+    platform === "win32" ? target.replace(/\.+$/, "") : target;
+  return WINDOWS_BATCH_SHIM_EXTENSIONS.has(
+    pathImpl.extname(normalizedTarget).toLowerCase(),
+  );
 }
 
 export function isUncPath(target: string): boolean {
@@ -78,6 +99,32 @@ export function isUncPath(target: string): boolean {
 function hasRelativeSegment(target: string): boolean {
   const segments = target.split(/[\\/]+/);
   return segments.some((segment) => segment === "." || segment === "..");
+}
+
+function isDriveQualifiedWindowsAbsolute(target: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(target) && !target.slice(2).includes(":");
+}
+
+function isDriveRelativeWindowsPath(target: string): boolean {
+  return /^[A-Za-z]:(?![\\/])/.test(target);
+}
+
+function isDriveRootRelativeWindowsPath(target: string): boolean {
+  return /^[\\/][^\\/]/.test(target) || target === "\\" || target === "/";
+}
+
+function isTrustedAbsoluteDir(
+  dir: string,
+  platform: NodeJS.Platform,
+  pathImpl: typeof path.posix | typeof path.win32,
+): boolean {
+  if (dir.length === 0 || isUncPath(dir) || hasRelativeSegment(dir)) {
+    return false;
+  }
+  if (platform === "win32") {
+    return isDriveQualifiedWindowsAbsolute(dir);
+  }
+  return pathImpl.isAbsolute(dir);
 }
 
 function isRegularExecutableFile(
@@ -107,12 +154,25 @@ function getWindowsPathExtensions(
         .split(";")
         .map((ext) => ext.trim().toLowerCase())
         .filter((ext) => ext.length > 0 && ext.startsWith("."))
-    : [...WINDOWS_DEFAULT_PATHEXT, ".bat", ".cmd"];
+    : [...WINDOWS_SAFE_PATHEXT, ".bat", ".cmd"];
 
-  const safeExts = parsed.filter((ext) => !WINDOWS_BATCH_SHIM_EXTENSIONS.has(ext));
-  const batchExts = parsed.filter((ext) => WINDOWS_BATCH_SHIM_EXTENSIONS.has(ext));
+  const safeExts: string[] = [];
+  const batchExts: string[] = [];
+  const seenSafe = new Set<string>();
+  const seenBatch = new Set<string>();
+
+  for (const ext of parsed) {
+    if (WINDOWS_SAFE_PATHEXT_SET.has(ext) && !seenSafe.has(ext)) {
+      seenSafe.add(ext);
+      safeExts.push(ext);
+    } else if (WINDOWS_BATCH_SHIM_EXTENSIONS.has(ext) && !seenBatch.has(ext)) {
+      seenBatch.add(ext);
+      batchExts.push(ext);
+    }
+  }
+
   return {
-    safeExts: safeExts.length > 0 ? safeExts : WINDOWS_DEFAULT_PATHEXT,
+    safeExts: safeExts.length > 0 ? safeExts : WINDOWS_SAFE_PATHEXT,
     batchExts: batchExts.length > 0 ? batchExts : [".bat", ".cmd"],
   };
 }
@@ -120,6 +180,10 @@ function getWindowsPathExtensions(
 export interface ResolveSafeBinaryOptions {
   readonly platform?: NodeJS.Platform;
   readonly pathext?: string;
+  readonly isExecutableFile?: (
+    filePath: string,
+    platform: NodeJS.Platform,
+  ) => boolean;
 }
 
 export function resolveSafeBinaryPath(
@@ -128,6 +192,8 @@ export function resolveSafeBinaryPath(
   options?: ResolveSafeBinaryOptions,
 ): string {
   const platform = options?.platform ?? process.platform;
+  const pathImpl = getPathModule(platform);
+  const checkExecutable = options?.isExecutableFile ?? isRegularExecutableFile;
 
   if (typeof binaryNameOrPath !== "string") {
     throw new Error("Binary name or path must be a string");
@@ -146,18 +212,43 @@ export function resolveSafeBinaryPath(
       `Relative path segments are not allowed in binary path: ${binaryNameOrPath}`,
     );
   }
-  if (isWindowsBatchShim(binaryNameOrPath)) {
+  if (platform === "win32") {
+    if (isDriveRootRelativeWindowsPath(binaryNameOrPath)) {
+      throw new Error(
+        `Relative or drive-root-relative binary path is not allowed (CWE-426): ${binaryNameOrPath}`,
+      );
+    }
+    if (isDriveRelativeWindowsPath(binaryNameOrPath)) {
+      throw new Error(
+        `Relative (drive-relative) binary path is not allowed (CWE-426): ${binaryNameOrPath}`,
+      );
+    }
+  }
+  if (isWindowsBatchShim(binaryNameOrPath, pathImpl, platform)) {
     throw new Error(
       `Windows batch shims (.cmd/.bat) cannot be executed safely without a shell: ${binaryNameOrPath}. Configure the underlying .exe executable instead.`,
+    );
+  }
+  if (
+    platform === "win32" &&
+    binaryNameOrPath.includes(":") &&
+    !isDriveQualifiedWindowsAbsolute(binaryNameOrPath)
+  ) {
+    throw new Error(
+      `Relative or malformed drive binary path is not allowed (CWE-426): ${binaryNameOrPath}`,
     );
   }
 
   const containsSeparator =
     binaryNameOrPath.includes("/") || binaryNameOrPath.includes("\\");
+  const isExplicitAbsolute =
+    platform === "win32"
+      ? isDriveQualifiedWindowsAbsolute(binaryNameOrPath)
+      : pathImpl.isAbsolute(binaryNameOrPath);
 
-  if (path.isAbsolute(binaryNameOrPath)) {
-    const normalized = path.normalize(binaryNameOrPath);
-    if (!isRegularExecutableFile(normalized, platform)) {
+  if (isExplicitAbsolute) {
+    const normalized = pathImpl.normalize(binaryNameOrPath);
+    if (!checkExecutable(normalized, platform)) {
       throw new Error(
         `Resolved binary path does not exist or is not an executable file: ${normalized}`,
       );
@@ -172,41 +263,37 @@ export function resolveSafeBinaryPath(
   }
 
   const effectivePath =
-    pathEnv ?? process.env.PATH ?? process.env.Path ?? "";
-  const pathDirs = effectivePath.split(path.delimiter);
+    pathEnv ??
+    (platform === "win32"
+      ? readProcessEnvCaseAware(process.env, "PATH")
+      : process.env.PATH) ??
+    "";
+  const pathDirs = effectivePath.split(pathImpl.delimiter);
   const { safeExts, batchExts } = getWindowsPathExtensions(options?.pathext);
   const isWinExtensionless =
-    platform === "win32" && path.extname(binaryNameOrPath) === "";
+    platform === "win32" && pathImpl.extname(binaryNameOrPath) === "";
   const candidates = isWinExtensionless
-    ? [
-        binaryNameOrPath,
-        ...safeExts.map((ext) => `${binaryNameOrPath}${ext}`),
-      ]
+    ? safeExts.map((ext) => `${binaryNameOrPath}${ext}`)
     : [binaryNameOrPath];
 
   let rejectedBatchShim: string | undefined;
 
   for (const rawDir of pathDirs) {
     const dir = rawDir.trim();
-    if (
-      dir.length === 0 ||
-      isUncPath(dir) ||
-      !path.isAbsolute(dir) ||
-      hasRelativeSegment(dir)
-    ) {
+    if (!isTrustedAbsoluteDir(dir, platform, pathImpl)) {
       continue;
     }
     for (const candidateName of candidates) {
-      const candidatePath = path.join(dir, candidateName);
-      if (isRegularExecutableFile(candidatePath, platform)) {
-        return path.normalize(candidatePath);
+      const candidatePath = pathImpl.join(dir, candidateName);
+      if (checkExecutable(candidatePath, platform)) {
+        return pathImpl.normalize(candidatePath);
       }
     }
     if (isWinExtensionless && rejectedBatchShim === undefined) {
       for (const batchExt of batchExts) {
-        const batchCandidate = path.join(dir, `${binaryNameOrPath}${batchExt}`);
-        if (isRegularExecutableFile(batchCandidate, platform)) {
-          rejectedBatchShim = path.normalize(batchCandidate);
+        const batchCandidate = pathImpl.join(dir, `${binaryNameOrPath}${batchExt}`);
+        if (checkExecutable(batchCandidate, platform)) {
+          rejectedBatchShim = pathImpl.normalize(batchCandidate);
           break;
         }
       }
@@ -359,10 +446,56 @@ function sendPosixSignal(pid: number, signal: NodeJS.Signals): void {
   }
 }
 
+export interface TaskkillFsOps {
+  readonly lstatSync: (targetPath: string) => {
+    isSymbolicLink(): boolean;
+    isDirectory(): boolean;
+    isFile(): boolean;
+  };
+  readonly realpathSync: (targetPath: string) => string;
+}
+
+const DEFAULT_TASKKILL_FS_OPS: TaskkillFsOps = {
+  lstatSync,
+  realpathSync,
+};
+
+function stripTrailingSeparators(
+  target: string,
+  platform: NodeJS.Platform,
+): string {
+  if (platform === "win32") {
+    if (/^[A-Za-z]:[\\/]$/.test(target)) {
+      return target;
+    }
+    return target.replace(/[\\/]+$/, "");
+  }
+  if (target === "/") {
+    return target;
+  }
+  return target.replace(/\/+$/, "");
+}
+
+function isDirectChildPath(
+  parentReal: string,
+  childReal: string,
+  expectedName: string,
+  platform: NodeJS.Platform,
+  pathImpl: typeof path.posix | typeof path.win32,
+): boolean {
+  const expected = pathImpl.join(parentReal, expectedName);
+  if (platform === "win32") {
+    return childReal.toLowerCase() === expected.toLowerCase();
+  }
+  return childReal === expected;
+}
+
 export function resolveTrustedWindowsTaskkillPath(
   sourceEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
+  fsOps: TaskkillFsOps = DEFAULT_TASKKILL_FS_OPS,
 ): string {
+  const pathImpl = getPathModule(platform);
   const systemRoot = readProcessEnvCaseAware(sourceEnv, "SystemRoot");
   if (
     typeof systemRoot !== "string" ||
@@ -378,44 +511,125 @@ export function resolveTrustedWindowsTaskkillPath(
   if (hasRelativeSegment(systemRoot)) {
     throw new Error(`SystemRoot must not contain relative segments: ${systemRoot}`);
   }
-  if (!path.isAbsolute(systemRoot)) {
+  if (platform === "win32" || /^[A-Za-z]:/.test(systemRoot)) {
+    if (!isDriveQualifiedWindowsAbsolute(systemRoot)) {
+      throw new Error(`SystemRoot must be a local drive absolute path: ${systemRoot}`);
+    }
+  } else if (!pathImpl.isAbsolute(systemRoot)) {
     throw new Error(`SystemRoot must be an absolute local directory: ${systemRoot}`);
   }
-  if (
-    (platform === "win32" || /^[A-Za-z]:/.test(systemRoot)) &&
-    !/^[A-Za-z]:[\\/]/.test(systemRoot)
-  ) {
-    throw new Error(`SystemRoot must be a local drive absolute path: ${systemRoot}`);
-  }
 
-  const normalizedRoot = path.normalize(systemRoot);
+  const normalizedRoot = stripTrailingSeparators(
+    pathImpl.normalize(systemRoot),
+    platform,
+  );
   let rootStat;
   try {
-    rootStat = statSync(normalizedRoot);
+    rootStat = fsOps.lstatSync(normalizedRoot);
   } catch {
     throw new Error(`SystemRoot directory does not exist: ${normalizedRoot}`);
+  }
+  if (rootStat.isSymbolicLink()) {
+    throw new Error(`SystemRoot must not be a symbolic link: ${normalizedRoot}`);
   }
   if (!rootStat.isDirectory()) {
     throw new Error(`SystemRoot is not a directory: ${normalizedRoot}`);
   }
 
-  const taskkillPath = path.join(normalizedRoot, "System32", "taskkill.exe");
+  let realRoot: string;
+  try {
+    realRoot = stripTrailingSeparators(
+      fsOps.realpathSync(normalizedRoot),
+      platform,
+    );
+  } catch {
+    throw new Error(`Failed to canonicalize SystemRoot: ${normalizedRoot}`);
+  }
+  if (isUncPath(realRoot)) {
+    throw new Error(`SystemRoot resolved to a UNC path: ${realRoot}`);
+  }
+
+  const system32Path = pathImpl.join(normalizedRoot, "System32");
+  let sys32Stat;
+  try {
+    sys32Stat = fsOps.lstatSync(system32Path);
+  } catch {
+    throw new Error(`Trusted System32 directory not found at ${system32Path}`);
+  }
+  if (sys32Stat.isSymbolicLink()) {
+    throw new Error(
+      `Trusted System32 directory must not be a symbolic link: ${system32Path}`,
+    );
+  }
+  if (!sys32Stat.isDirectory()) {
+    throw new Error(`Trusted System32 path is not a directory: ${system32Path}`);
+  }
+
+  let realSystem32: string;
+  try {
+    realSystem32 = stripTrailingSeparators(
+      fsOps.realpathSync(system32Path),
+      platform,
+    );
+  } catch {
+    throw new Error(`Failed to canonicalize System32 directory: ${system32Path}`);
+  }
+  if (
+    isUncPath(realSystem32) ||
+    !isDirectChildPath(realRoot, realSystem32, "System32", platform, pathImpl)
+  ) {
+    throw new Error(
+      `Trusted System32 directory escaped SystemRoot containment: ${realSystem32}`,
+    );
+  }
+
+  const taskkillPath = pathImpl.join(system32Path, "taskkill.exe");
   let binStat;
   try {
-    binStat = statSync(taskkillPath);
+    binStat = fsOps.lstatSync(taskkillPath);
   } catch {
     throw new Error(`Trusted taskkill.exe not found at ${taskkillPath}`);
+  }
+  if (binStat.isSymbolicLink()) {
+    throw new Error(
+      `Trusted taskkill.exe must not be a symbolic link: ${taskkillPath}`,
+    );
   }
   if (!binStat.isFile()) {
     throw new Error(`Trusted taskkill.exe is not a regular file: ${taskkillPath}`);
   }
 
-  return taskkillPath;
+  let realTaskkill: string;
+  try {
+    realTaskkill = fsOps.realpathSync(taskkillPath);
+  } catch {
+    throw new Error(`Failed to canonicalize trusted taskkill.exe: ${taskkillPath}`);
+  }
+  if (
+    isUncPath(realTaskkill) ||
+    !isDirectChildPath(
+      realSystem32,
+      realTaskkill,
+      "taskkill.exe",
+      platform,
+      pathImpl,
+    )
+  ) {
+    throw new Error(
+      `Trusted taskkill.exe escaped System32 containment: ${realTaskkill}`,
+    );
+  }
+
+  return realTaskkill;
 }
 
 export interface KillProcessTreeOptions {
   readonly platform?: NodeJS.Platform;
   readonly env?: NodeJS.ProcessEnv;
+  readonly resolveTaskkillPathImpl?: (
+    sourceEnv: NodeJS.ProcessEnv,
+    platform: NodeJS.Platform,
+  ) => string;
   readonly execFileImpl?: (
     file: string,
     args: readonly string[],
@@ -442,6 +656,12 @@ export async function killProcessTree(
   const platform = options?.platform ?? process.platform;
 
   if (platform === "win32") {
+    const resolveTaskkill =
+      options?.resolveTaskkillPathImpl ?? resolveTrustedWindowsTaskkillPath;
+    const taskkillPath = resolveTaskkill(
+      options?.env ?? process.env,
+      platform,
+    );
     const effectiveTimeoutMs =
       Number.isFinite(graceTimeoutMs) && graceTimeoutMs >= 0
         ? Math.max(1, Math.floor(graceTimeoutMs))
@@ -450,10 +670,6 @@ export async function killProcessTree(
       options?.execFileImpl ??
       ((file, args, execOpts) => execFileAsync(file, [...args], execOpts));
     try {
-      const taskkillPath = resolveTrustedWindowsTaskkillPath(
-        options?.env ?? process.env,
-        platform,
-      );
       await runExecFile(taskkillPath, ["/F", "/T", "/PID", String(pid)], {
         shell: false,
         windowsHide: true,
