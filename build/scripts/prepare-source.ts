@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -190,6 +190,33 @@ function overlayBrandingAssets(options: PrepareOptions): void {
   }
 }
 
+export function overlayBuiltinExtensions(options: PrepareOptions): string | undefined {
+  const srcDir = path.join(options.repoRoot, "extensions", "koality-assured-core");
+  const destDir = path.join(options.targetDir, "extensions", "koality-assured-core");
+
+  if (!existsSync(srcDir)) {
+    return undefined;
+  }
+
+  if (options.dryRun) {
+    console.log(`[prepare-source] Would overlay built-in extension: extensions/koality-assured-core -> ${destDir}`);
+    return destDir;
+  }
+
+  rmSync(destDir, { recursive: true, force: true });
+  mkdirSync(path.dirname(destDir), { recursive: true });
+  cpSync(srcDir, destDir, {
+    recursive: true,
+    filter: (src) => {
+      const rel = path.relative(srcDir, src);
+      const segments = rel ? rel.split(path.sep) : [];
+      return !segments.includes("node_modules") && !segments.includes(".git");
+    },
+  });
+  console.log("[prepare-source] Overlaid built-in extension: extensions/koality-assured-core");
+  return destDir;
+}
+
 export function prepareSource(options: PrepareOptions): void {
   const patches = listPatchFiles(options.patchDir);
   if (patches.length === 0) {
@@ -202,6 +229,7 @@ export function prepareSource(options: PrepareOptions): void {
     console.log(`  Tag:        ${options.tag}`);
     console.log(`  Target:     ${options.targetDir}`);
     console.log(`  Patches:    ${patches.map((p) => path.basename(p)).join(", ")}`);
+    console.log("  Extensions: extensions/koality-assured-core");
     return;
   }
 
@@ -210,6 +238,7 @@ export function prepareSource(options: PrepareOptions): void {
 
   if (!options.checkOnly) {
     overlayBrandingAssets(options);
+    overlayBuiltinExtensions(options);
   }
   console.log("[prepare-source] Done.");
 }

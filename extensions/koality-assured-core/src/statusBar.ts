@@ -1,0 +1,108 @@
+import {
+  StatusBarAlignment,
+  type Disposable,
+  type StatusBarItem,
+  type VscodeApi,
+} from "./vscodeApi.ts";
+
+export interface ContextUsageSummary {
+  readonly usedTokens: number;
+  readonly limitTokens: number;
+  readonly percentage: number;
+  readonly severity: "normal" | "warning" | "error";
+  readonly text: string;
+}
+
+export function formatContextUsage(usedTokens: number, limitTokens: number): ContextUsageSummary {
+  const safeUsed = Math.max(0, Math.round(usedTokens));
+  const safeLimit = Math.max(0, Math.round(limitTokens));
+  const rawPct = safeLimit > 0 ? Math.round((safeUsed / safeLimit) * 100) : 0;
+  const percentage = Math.max(0, Math.min(100, rawPct));
+  const severity: "normal" | "warning" | "error" =
+    percentage >= 80 ? "error" : percentage >= 50 ? "warning" : "normal";
+
+  return {
+    usedTokens: safeUsed,
+    limitTokens: safeLimit,
+    percentage,
+    severity,
+    text: `${safeUsed} / ${safeLimit} tokens (${percentage}%)`,
+  };
+}
+
+export class HarnessStatusBarController implements Disposable {
+  readonly spokeItem: StatusBarItem;
+  readonly worktreeItem: StatusBarItem;
+  readonly contextItem: StatusBarItem;
+
+  private readonly vscode: VscodeApi;
+  private disposed = false;
+
+  constructor(vscode: VscodeApi) {
+    this.vscode = vscode;
+    const left = vscode.StatusBarAlignment?.Left ?? StatusBarAlignment.Left;
+    const right = vscode.StatusBarAlignment?.Right ?? StatusBarAlignment.Right;
+
+    this.spokeItem = vscode.window.createStatusBarItem(left, 100);
+    this.spokeItem.name = "Koality Domain Spoke";
+    this.spokeItem.command = "koality.switchSpoke";
+    this.spokeItem.tooltip = "Active Koality domain spoke (click to switch)";
+    this.updateSpoke("default");
+    this.spokeItem.show();
+
+    this.worktreeItem = vscode.window.createStatusBarItem(left, 99);
+    this.worktreeItem.name = "Koality Active Worktree";
+    this.worktreeItem.command = "koality.refreshWorktrees";
+    this.worktreeItem.tooltip = "Active Koality worktree and branch (click to refresh)";
+    this.updateWorktree("main");
+    this.worktreeItem.show();
+
+    this.contextItem = vscode.window.createStatusBarItem(right, 100);
+    this.contextItem.name = "Koality Context Window";
+    this.contextItem.command = "koality.compactSession";
+    this.contextItem.tooltip = "Context window usage (click to compact session)";
+    this.updateContextUsage(0, 128000);
+    this.contextItem.show();
+  }
+
+  updateSpoke(spokeName: string): void {
+    const normalized = spokeName.trim() || "default";
+    this.spokeItem.text = `$(layers) Spoke: ${normalized}`;
+  }
+
+  updateWorktree(branch: string, worktreeSlug?: string): void {
+    const normalizedBranch = branch.trim() || "main";
+    this.worktreeItem.text = worktreeSlug
+      ? `$(git-branch) ${worktreeSlug} (${normalizedBranch})`
+      : `$(git-branch) ${normalizedBranch}`;
+  }
+
+  updateContextUsage(usedTokens: number, limitTokens: number): ContextUsageSummary {
+    const summary = formatContextUsage(usedTokens, limitTokens);
+    this.contextItem.text = `$(dashboard) ${summary.text}`;
+    this.contextItem.tooltip = `Context window: ${summary.text} (click to compact session)`;
+
+    if (summary.severity === "error") {
+      this.contextItem.color = new this.vscode.ThemeColor("statusBarItem.errorForeground");
+      this.contextItem.backgroundColor = new this.vscode.ThemeColor("statusBarItem.errorBackground");
+    } else if (summary.severity === "warning") {
+      this.contextItem.color = new this.vscode.ThemeColor("statusBarItem.warningForeground");
+      this.contextItem.backgroundColor = new this.vscode.ThemeColor("statusBarItem.warningBackground");
+    } else {
+      this.contextItem.color = undefined;
+      this.contextItem.backgroundColor = undefined;
+    }
+
+    return summary;
+  }
+
+  dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    this.spokeItem.dispose();
+    this.worktreeItem.dispose();
+    this.contextItem.dispose();
+  }
+}

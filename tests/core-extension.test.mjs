@@ -1,0 +1,460 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { overlayBuiltinExtensions, parseArgs } from "../build/scripts/prepare-source.ts";
+import { activate, deactivate } from "../extensions/koality-assured-core/src/extension.ts";
+import { HarnessStatusBarController } from "../extensions/koality-assured-core/src/statusBar.ts";
+import {
+  ChatViewProvider,
+  escapeHtml,
+} from "../extensions/koality-assured-core/src/views/chatViewProvider.ts";
+import { SpokeHubViewProvider } from "../extensions/koality-assured-core/src/views/spokeHubViewProvider.ts";
+import { WorktreeViewProvider } from "../extensions/koality-assured-core/src/views/worktreeViewProvider.ts";
+import {
+  StatusBarAlignment,
+  TreeItemCollapsibleState,
+} from "../extensions/koality-assured-core/src/vscodeApi.ts";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function createMockVscode() {
+  const registeredWebviewViews = new Map();
+  const registeredTreeProviders = new Map();
+  const registeredCommands = new Map();
+  const executedCommands = [];
+  const statusBarItems = [];
+  const infoMessages = [];
+  let quickPickSelection;
+
+  class MockEventEmitter {
+    #listeners = new Set();
+
+    event = (listener) => {
+      this.#listeners.add(listener);
+      return {
+        dispose: () => {
+          this.#listeners.delete(listener);
+        },
+      };
+    };
+
+    fire(data) {
+      for (const listener of this.#listeners) {
+        listener(data);
+      }
+    }
+
+    dispose() {
+      this.#listeners.clear();
+    }
+  }
+
+  class MockThemeColor {
+    constructor(id) {
+      this.id = id;
+    }
+  }
+
+  class MockThemeIcon {
+    constructor(id, color) {
+      this.id = id;
+      this.color = color;
+    }
+  }
+
+  class MockTreeItem {
+    constructor(label, collapsibleState) {
+      this.label = label;
+      this.collapsibleState = collapsibleState;
+    }
+  }
+
+  const api = {
+    window: {
+      registerWebviewViewProvider(viewId, provider) {
+        registeredWebviewViews.set(viewId, provider);
+        return {
+          dispose: () => {
+            registeredWebviewViews.delete(viewId);
+          },
+        };
+      },
+      registerTreeDataProvider(viewId, provider) {
+        registeredTreeProviders.set(viewId, provider);
+        return {
+          dispose: () => {
+            registeredTreeProviders.delete(viewId);
+          },
+        };
+      },
+      createStatusBarItem(alignment, priority) {
+        const item = {
+          alignment,
+          priority,
+          text: "",
+          tooltip: undefined,
+          command: undefined,
+          color: undefined,
+          backgroundColor: undefined,
+          name: undefined,
+          visible: false,
+          disposed: false,
+          show() {
+            this.visible = true;
+          },
+          hide() {
+            this.visible = false;
+          },
+          dispose() {
+            this.disposed = true;
+          },
+        };
+        statusBarItems.push(item);
+        return item;
+      },
+      async showInformationMessage(message) {
+        infoMessages.push(message);
+        return undefined;
+      },
+      async showWarningMessage(message) {
+        infoMessages.push(message);
+        return undefined;
+      },
+      async showQuickPick(items) {
+        return quickPickSelection ?? items[0];
+      },
+    },
+    commands: {
+      registerCommand(command, callback) {
+        registeredCommands.set(command, callback);
+        return {
+          dispose: () => {
+            registeredCommands.delete(command);
+          },
+        };
+      },
+      async executeCommand(command, ...args) {
+        executedCommands.push({ command, args });
+        const handler = registeredCommands.get(command);
+        if (handler) {
+          return handler(...args);
+        }
+        return undefined;
+      },
+    },
+    EventEmitter: MockEventEmitter,
+    ThemeColor: MockThemeColor,
+    ThemeIcon: MockThemeIcon,
+    TreeItem: MockTreeItem,
+    TreeItemCollapsibleState,
+    StatusBarAlignment,
+  };
+
+  return {
+    api,
+    registeredWebviewViews,
+    registeredTreeProviders,
+    registeredCommands,
+    executedCommands,
+    statusBarItems,
+    infoMessages,
+    setQuickPickSelection(value) {
+      quickPickSelection = value;
+    },
+  };
+}
+
+test("koality-assured-core package.json manifest matches requirements", () => {
+  const manifestPath = path.join(repoRoot, "extensions", "koality-assured-core", "package.json");
+  const rawText = readFileSync(manifestPath, "utf8");
+  const manifest = JSON.parse(rawText);
+
+  assert.equal(manifest.name, "koality-assured-core");
+  assert.equal(manifest.displayName, "Koality Assured Core");
+  assert.equal(manifest.publisher, "koality-assured");
+  assert.equal(manifest.version, "0.1.0");
+  assert.equal(manifest.license, "MIT");
+  assert.equal(manifest.type, "module");
+  assert.equal(manifest.main, "./out/extension.js");
+  assert.equal(manifest.engines?.vscode, "^1.95.0");
+  assert.deepEqual(manifest.activationEvents, ["onStartupFinished"]);
+
+  const activitybar = manifest.contributes?.viewsContainers?.activitybar ?? [];
+  assert.equal(activitybar.length, 1);
+  assert.equal(activitybar[0].id, "koality-harness");
+  assert.equal(activitybar[0].icon, "media/koality-icon.svg");
+  assert.equal(
+    existsSync(path.join(repoRoot, "extensions", "koality-assured-core", activitybar[0].icon)),
+    true
+  );
+
+  const views = manifest.contributes?.views?.["koality-harness"] ?? [];
+  assert.deepEqual(
+    views.map((v) => ({ id: v.id, type: v.type })),
+    [
+      { id: "koality.chatView", type: "webview" },
+      { id: "koality.spokeHubView", type: "tree" },
+      { id: "koality.worktreeView", type: "tree" },
+    ]
+  );
+
+  const commands = manifest.contributes?.commands ?? [];
+  assert.deepEqual(
+    commands.map((c) => c.command),
+    [
+      "koality.openChat",
+      "koality.switchSpoke",
+      "koality.syncBaseline",
+      "koality.compactSession",
+      "koality.refreshWorktrees",
+    ]
+  );
+
+  const configProps = manifest.contributes?.configuration?.properties ?? {};
+  assert.ok(configProps["koality.harnessBinaryPath"]);
+  assert.ok(configProps["koality.stateDbPath"]);
+  assert.ok(configProps["koality.defaultModel"]);
+  assert.deepEqual(configProps["koality.permissionMode"]?.enum, ["ask", "auto-edit", "yolo"]);
+  assert.equal(configProps["koality.permissionMode"]?.default, "ask");
+
+  const lower = rawText.toLowerCase();
+  assert.equal(lower.includes("visualstudio.com"), false);
+  assert.equal(lower.includes("microsoft.com"), false);
+});
+
+test("activate registers all 3 views, 5 commands, and 3 status bar items and deactivate disposes cleanly", async () => {
+  const mock = createMockVscode();
+  const context = { subscriptions: [] };
+
+  const ext = await activate(context, mock.api);
+
+  assert.equal(mock.registeredWebviewViews.has("koality.chatView"), true);
+  assert.equal(mock.registeredTreeProviders.has("koality.spokeHubView"), true);
+  assert.equal(mock.registeredTreeProviders.has("koality.worktreeView"), true);
+
+  for (const cmd of [
+    "koality.openChat",
+    "koality.switchSpoke",
+    "koality.syncBaseline",
+    "koality.compactSession",
+    "koality.refreshWorktrees",
+  ]) {
+    assert.equal(mock.registeredCommands.has(cmd), true, `Expected command ${cmd}`);
+  }
+
+  assert.equal(mock.statusBarItems.length, 3);
+  assert.equal(mock.statusBarItems.every((item) => item.visible && !item.disposed), true);
+  assert.ok(context.subscriptions.length >= 11);
+
+  await mock.api.commands.executeCommand("koality.compactSession");
+  assert.equal(mock.infoMessages.length, 1);
+
+  ext.spokeHubViewProvider.setSpokes([
+    { id: "core", name: "Core", syncStatus: "in_sync" },
+    { id: "sec", name: "Security", syncStatus: "updates_available" },
+  ]);
+  await mock.api.commands.executeCommand("koality.switchSpoke", "sec");
+  assert.match(ext.statusBar.spokeItem.text, /Security/);
+
+  deactivate();
+  assert.equal(mock.registeredWebviewViews.size, 0);
+  assert.equal(mock.registeredTreeProviders.size, 0);
+  assert.equal(mock.registeredCommands.size, 0);
+  assert.equal(mock.statusBarItems.every((item) => item.disposed), true);
+});
+
+test("HarnessStatusBarController formats context fuel gauge and applies threshold colors", () => {
+  const mock = createMockVscode();
+  const controller = new HarnessStatusBarController(mock.api);
+
+  const normal = controller.updateContextUsage(25000, 100000);
+  assert.equal(normal.percentage, 25);
+  assert.equal(normal.severity, "normal");
+  assert.match(controller.contextItem.text, /25000 \/ 100000 tokens \(25%\)/);
+  assert.equal(controller.contextItem.color, undefined);
+  assert.equal(controller.contextItem.backgroundColor, undefined);
+
+  const warning = controller.updateContextUsage(50000, 100000);
+  assert.equal(warning.percentage, 50);
+  assert.equal(warning.severity, "warning");
+  assert.match(controller.contextItem.text, /50000 \/ 100000 tokens \(50%\)/);
+  assert.equal(controller.contextItem.color?.id, "statusBarItem.warningForeground");
+  assert.equal(controller.contextItem.backgroundColor?.id, "statusBarItem.warningBackground");
+
+  const error = controller.updateContextUsage(80000, 100000);
+  assert.equal(error.percentage, 80);
+  assert.equal(error.severity, "error");
+  assert.match(controller.contextItem.text, /80000 \/ 100000 tokens \(80%\)/);
+  assert.equal(controller.contextItem.color?.id, "statusBarItem.errorForeground");
+  assert.equal(controller.contextItem.backgroundColor?.id, "statusBarItem.errorBackground");
+
+  controller.dispose();
+  assert.equal(mock.statusBarItems.every((item) => item.disposed), true);
+});
+
+test("ChatViewProvider renders strict CSP, accessible regions, focus outline, and escapes XSS", () => {
+  const mock = createMockVscode();
+  const provider = new ChatViewProvider(mock.api);
+
+  const xssPayload = `<script>alert("xss")</script><img src=x onerror="steal()">`;
+  assert.equal(
+    escapeHtml(xssPayload),
+    "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;&lt;img src=x onerror=&quot;steal()&quot;&gt;"
+  );
+
+  const html = provider.renderHtml({
+    nonce: "test-nonce-123",
+    messages: [{ role: "user", content: xssPayload }],
+    milestone: "Turn complete",
+    streamText: "streaming chunk",
+  });
+
+  assert.match(
+    html,
+    /content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-test-nonce-123';"/
+  );
+  assert.match(html, /<script nonce="test-nonce-123">/);
+  assert.match(html, /:focus-visible\s*\{\s*outline:\s*2px solid/);
+  assert.match(html, /id="status-milestones"[^>]*aria-live="polite"/);
+  assert.match(html, /id="stream-output"[^>]*aria-hidden="true"/);
+  assert.match(html, /id="compact-btn"[^>]*>\/compact<\/button>/);
+  assert.equal(html.includes('<script>alert("xss")</script>'), false);
+  assert.equal(html.includes("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"), true);
+
+  let receivedMessage = null;
+  let messageListener;
+  const mockWebviewView = {
+    webview: {
+      options: {},
+      html: "",
+      cspSource: "vscode-webview://test",
+      postMessage(msg) {
+        receivedMessage = msg;
+        return true;
+      },
+      onDidReceiveMessage(listener) {
+        messageListener = listener;
+        return { dispose() {} };
+      },
+    },
+  };
+
+  provider.resolveWebviewView(mockWebviewView, {}, { isCancellationRequested: false });
+  assert.equal(mockWebviewView.webview.options.enableScripts, true);
+  assert.match(mockWebviewView.webview.html, /Koality Agent Chat/);
+
+  provider.postMilestone("Compacted");
+  assert.deepEqual(receivedMessage, { type: "milestone", text: "Compacted" });
+  assert.equal(typeof messageListener, "function");
+
+  provider.dispose();
+});
+
+test("SpokeHubViewProvider and WorktreeViewProvider expose tree items and emit refresh events", () => {
+  const mock = createMockVscode();
+
+  const spokeHub = new SpokeHubViewProvider(
+    mock.api,
+    [
+      { id: "core", name: "Core", syncStatus: "in_sync" },
+      { id: "infra", name: "Infra", syncStatus: "updates_available" },
+      { id: "docs", name: "Docs", syncStatus: "diverged" },
+    ],
+    "core"
+  );
+
+  let spokeRefreshes = 0;
+  spokeHub.onDidChangeTreeData(() => {
+    spokeRefreshes += 1;
+  });
+
+  const spokes = spokeHub.getChildren();
+  assert.equal(spokes.length, 3);
+  const coreItem = spokeHub.getTreeItem(spokes[0]);
+  const infraItem = spokeHub.getTreeItem(spokes[1]);
+  const docsItem = spokeHub.getTreeItem(spokes[2]);
+
+  assert.equal(coreItem.label, "Core");
+  assert.match(coreItem.description ?? "", /active/);
+  assert.match(coreItem.description ?? "", /in_sync/);
+  assert.equal(infraItem.description, "updates_available");
+  assert.equal(docsItem.description, "diverged");
+
+  spokeHub.setActiveSpoke("infra");
+  assert.equal(spokeHub.getActiveSpokeId(), "infra");
+  assert.equal(spokeRefreshes, 1);
+
+  const worktreeView = new WorktreeViewProvider(mock.api, [
+    {
+      slug: "slice3-core",
+      branch: "feat/slice3-core-extension",
+      path: "/tmp/wt/slice3",
+      active: true,
+      claims: [{ area: "extensions/koality-assured-core", owner: "agent-3", status: "active" }],
+    },
+  ]);
+
+  let wtRefreshes = 0;
+  worktreeView.onDidChangeTreeData(() => {
+    wtRefreshes += 1;
+  });
+
+  const wtNodes = worktreeView.getChildren();
+  assert.equal(wtNodes.length, 1);
+  const wtItem = worktreeView.getTreeItem(wtNodes[0]);
+  assert.equal(wtItem.label, "slice3-core");
+  assert.match(wtItem.description ?? "", /feat\/slice3-core-extension/);
+  assert.equal(wtItem.collapsibleState, TreeItemCollapsibleState.Expanded);
+
+  const claimNodes = worktreeView.getChildren(wtNodes[0]);
+  assert.equal(claimNodes.length, 1);
+  const claimItem = worktreeView.getTreeItem(claimNodes[0]);
+  assert.equal(claimItem.label, "extensions/koality-assured-core");
+  assert.match(claimItem.description ?? "", /agent-3/);
+
+  worktreeView.refresh();
+  assert.equal(wtRefreshes, 1);
+
+  spokeHub.dispose();
+  worktreeView.dispose();
+});
+
+test("overlayBuiltinExtensions supports dry-run and copies extension excluding node_modules and .git", () => {
+  const tempTarget = mkdtempSync(path.join(os.tmpdir(), "koality-ext-overlay-"));
+  const fakeExtNodeModules = path.join(
+    repoRoot,
+    "extensions",
+    "koality-assured-core",
+    "node_modules"
+  );
+  const createdTempNodeModules = !existsSync(fakeExtNodeModules);
+
+  try {
+    const dryOpts = parseArgs(["--target", tempTarget, "--dry-run"], repoRoot);
+    const dryResult = overlayBuiltinExtensions(dryOpts);
+    assert.equal(dryResult, path.join(tempTarget, "extensions", "koality-assured-core"));
+    assert.equal(existsSync(path.join(tempTarget, "extensions")), false);
+
+    if (createdTempNodeModules) {
+      mkdirSync(fakeExtNodeModules, { recursive: true });
+      writeFileSync(path.join(fakeExtNodeModules, "should-not-copy.txt"), "skip", "utf8");
+    }
+
+    const realOpts = parseArgs(["--target", tempTarget], repoRoot);
+    const copiedDir = overlayBuiltinExtensions(realOpts);
+    assert.equal(copiedDir, path.join(tempTarget, "extensions", "koality-assured-core"));
+    assert.equal(existsSync(path.join(copiedDir, "package.json")), true);
+    assert.equal(existsSync(path.join(copiedDir, "src", "extension.ts")), true);
+    assert.equal(existsSync(path.join(copiedDir, "node_modules")), false);
+    assert.equal(existsSync(path.join(copiedDir, ".git")), false);
+  } finally {
+    if (createdTempNodeModules && existsSync(fakeExtNodeModules)) {
+      rmSync(fakeExtNodeModules, { recursive: true, force: true });
+    }
+    rmSync(tempTarget, { recursive: true, force: true });
+  }
+});

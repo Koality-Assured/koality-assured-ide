@@ -8,9 +8,11 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["build/**/*.ts", "tests/**/*.ts"],
+  "include": ["build/**/*.ts", "tests/**/*.ts", "extensions/koality-assured-core/src/**/*.ts"],
   "exclude": ["node_modules", ".upstream", "dist", "out"]
 }

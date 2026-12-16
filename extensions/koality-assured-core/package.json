@@ -1,0 +1,102 @@
+{
+  "name": "koality-assured-core",
+  "displayName": "Koality Assured Core",
+  "description": "Native Koality Assured Harness integration providing Agent Chat & REPL, Spoke Hub, and Worktree & Claims views.",
+  "publisher": "koality-assured",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "main": "./out/extension.js",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "AI",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "koality-harness",
+          "title": "Koality Harness",
+          "icon": "media/koality-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "koality-harness": [
+        {
+          "id": "koality.chatView",
+          "type": "webview",
+          "name": "Agent Chat & REPL"
+        },
+        {
+          "id": "koality.spokeHubView",
+          "type": "tree",
+          "name": "Spoke Hub"
+        },
+        {
+          "id": "koality.worktreeView",
+          "type": "tree",
+          "name": "Worktrees & Claims"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "koality.openChat",
+        "title": "Koality: Focus Agent Chat"
+      },
+      {
+        "command": "koality.switchSpoke",
+        "title": "Koality: Switch Domain Spoke"
+      },
+      {
+        "command": "koality.syncBaseline",
+        "title": "Koality: Sync Harness Core Baseline"
+      },
+      {
+        "command": "koality.compactSession",
+        "title": "Koality: Compact Session Context"
+      },
+      {
+        "command": "koality.refreshWorktrees",
+        "title": "Koality: Refresh Worktrees & Claims"
+      }
+    ],
+    "configuration": {
+      "title": "Koality Assured Core",
+      "properties": {
+        "koality.harnessBinaryPath": {
+          "type": "string",
+          "default": "koality-harness",
+          "description": "Path or command name for the Koality Assured Harness ACP binary."
+        },
+        "koality.stateDbPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override path to the Koality Harness SQLite state database."
+        },
+        "koality.defaultModel": {
+          "type": "string",
+          "default": "",
+          "description": "Default model identifier used by new Koality Harness sessions."
+        },
+        "koality.permissionMode": {
+          "type": "string",
+          "enum": [
+            "ask",
+            "auto-edit",
+            "yolo"
+          ],
+          "default": "ask",
+          "description": "Execution permission policy for agent tool invocations."
+        }
+      }
+    }
+  }
+}
