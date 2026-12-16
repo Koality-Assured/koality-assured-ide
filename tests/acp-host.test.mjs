@@ -723,10 +723,15 @@ test("resolveSafeBinaryPath enforces Windows path rules, PATHEXT allowlist, and 
   const virtualFiles = new Set([
     "c:\\trusted\\bin\\tool.exe",
     "c:\\trusted\\bin\\tool",
+    "c:\\trusted\\bin\\harness-shim.cmd",
+    "c:\\trusted\\bin\\harness-shim.bat",
     "c:\\scriptsonly\\tool.vbs",
     "c:\\scriptsonly\\tool.ps1",
     "c:\\shimonly\\shimtool",
     "c:\\shimonly\\shimtool.cmd",
+    "c:\\shimonly\\harness-shim.cmd",
+    "c:\\shimonly\\harness-shim.bat",
+    "c:\\exeonly\\harness-shim.exe",
     "c:\\comonly\\comtool.com",
   ]);
   const virtualCheck = (filePath) => virtualFiles.has(filePath.toLowerCase());
@@ -746,6 +751,31 @@ test("resolveSafeBinaryPath enforces Windows path rules, PATHEXT allowlist, and 
         isExecutableFile: virtualCheck,
       }),
     /Relative path segments/,
+  );
+
+  // Direct drive-qualified .cmd/.bat paths (and trailing-dot variants) must be rejected on win32 across all host OSes
+  assert.throws(
+    () =>
+      resolveSafeBinaryPath("C:\\Trusted\\Bin\\harness-shim.cmd", undefined, {
+        platform: "win32",
+        isExecutableFile: virtualCheck,
+      }),
+    /\.cmd\/\.bat/,
+  );
+  assert.throws(
+    () =>
+      resolveSafeBinaryPath("C:\\Trusted\\Bin\\harness-shim.bat", undefined, {
+        platform: "win32",
+        isExecutableFile: virtualCheck,
+      }),
+    /\.cmd\/\.bat/,
+  );
+  assert.throws(
+    () =>
+      resolveSafeBinaryPath("C:\\Trusted\\Bin\\harness-shim.CMD.", undefined, {
+        platform: "win32",
+      }),
+    /\.cmd\/\.bat/,
   );
 
   // .exe wins ahead of extensionless file, and untrusted drive-relative / root-relative PATH entries are skipped
@@ -784,6 +814,16 @@ test("resolveSafeBinaryPath enforces Windows path rules, PATHEXT allowlist, and 
     /\.cmd\/\.bat/,
   );
 
+  // Safe .exe later on PATH resolves even if an earlier PATH entry has .cmd/.bat and PATHEXT lists .CMD first
+  assert.equal(
+    resolveSafeBinaryPath("harness-shim", "C:\\ShimOnly;C:\\ExeOnly", {
+      platform: "win32",
+      pathext: ".CMD;.BAT;.EXE",
+      isExecutableFile: virtualCheck,
+    }),
+    "C:\\ExeOnly\\harness-shim.exe",
+  );
+
   // .com is allowlisted alongside .exe
   assert.equal(
     resolveSafeBinaryPath("comtool", "C:\\ComOnly", {
@@ -809,16 +849,18 @@ test("resolveSafeBinaryPath enforces Windows path rules, PATHEXT allowlist, and 
       chmodSync(exePath, 0o755);
     }
 
-    assert.throws(
-      () => resolveSafeBinaryPath(cmdPath, undefined, { platform: "win32" }),
-      /\.cmd\/\.bat/,
-    );
-    assert.throws(
-      () => resolveSafeBinaryPath(batPath, undefined, { platform: "win32" }),
-      /\.cmd\/\.bat/,
-    );
+    assert.throws(() => resolveSafeBinaryPath(cmdPath), /\.cmd\/\.bat/);
+    assert.throws(() => resolveSafeBinaryPath(batPath), /\.cmd\/\.bat/);
 
     if (process.platform === "win32") {
+      assert.throws(
+        () => resolveSafeBinaryPath(cmdPath, undefined, { platform: "win32" }),
+        /\.cmd\/\.bat/,
+      );
+      assert.throws(
+        () => resolveSafeBinaryPath(batPath, undefined, { platform: "win32" }),
+        /\.cmd\/\.bat/,
+      );
       assert.throws(
         () =>
           resolveSafeBinaryPath("harness-shim", tempDir, {
