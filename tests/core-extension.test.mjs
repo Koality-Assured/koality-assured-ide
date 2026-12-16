@@ -425,13 +425,13 @@ test("SpokeHubViewProvider and WorktreeViewProvider expose tree items and emit r
 
 test("overlayBuiltinExtensions supports dry-run and copies extension excluding node_modules and .git", () => {
   const tempTarget = mkdtempSync(path.join(os.tmpdir(), "koality-ext-overlay-"));
-  const fakeExtNodeModules = path.join(
-    repoRoot,
-    "extensions",
-    "koality-assured-core",
-    "node_modules"
-  );
+  const extDir = path.join(repoRoot, "extensions", "koality-assured-core");
+  const fakeExtNodeModules = path.join(extDir, "node_modules");
+  const extOutDir = path.join(extDir, "out");
+  const extEntrypoint = path.join(extOutDir, "extension.js");
   const createdTempNodeModules = !existsSync(fakeExtNodeModules);
+  const createdTempOutDir = !existsSync(extOutDir);
+  const createdTempEntrypoint = !existsSync(extEntrypoint);
 
   try {
     const dryOpts = parseArgs(["--target", tempTarget, "--dry-run"], repoRoot);
@@ -443,17 +443,27 @@ test("overlayBuiltinExtensions supports dry-run and copies extension excluding n
       mkdirSync(fakeExtNodeModules, { recursive: true });
       writeFileSync(path.join(fakeExtNodeModules, "should-not-copy.txt"), "skip", "utf8");
     }
+    if (createdTempEntrypoint) {
+      mkdirSync(extOutDir, { recursive: true });
+      writeFileSync(extEntrypoint, "export function activate() {}\n", "utf8");
+    }
 
     const realOpts = parseArgs(["--target", tempTarget], repoRoot);
     const copiedDir = overlayBuiltinExtensions(realOpts);
     assert.equal(copiedDir, path.join(tempTarget, "extensions", "koality-assured-core"));
     assert.equal(existsSync(path.join(copiedDir, "package.json")), true);
     assert.equal(existsSync(path.join(copiedDir, "src", "extension.ts")), true);
+    assert.equal(existsSync(path.join(copiedDir, "out", "extension.js")), true);
     assert.equal(existsSync(path.join(copiedDir, "node_modules")), false);
     assert.equal(existsSync(path.join(copiedDir, ".git")), false);
   } finally {
     if (createdTempNodeModules && existsSync(fakeExtNodeModules)) {
       rmSync(fakeExtNodeModules, { recursive: true, force: true });
+    }
+    if (createdTempOutDir && existsSync(extOutDir)) {
+      rmSync(extOutDir, { recursive: true, force: true });
+    } else if (createdTempEntrypoint && existsSync(extEntrypoint)) {
+      rmSync(extEntrypoint, { force: true });
     }
     rmSync(tempTarget, { recursive: true, force: true });
   }
