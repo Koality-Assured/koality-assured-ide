@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -14,6 +14,7 @@ import {
   buildScrubbedEnv,
   killProcessTree,
   resolveSafeBinaryPath,
+  resolveTrustedWindowsTaskkillPath,
 } from "../extensions/koality-assured-core/src/acp/processTree.ts";
 import {
   createNdjsonLineParser,
@@ -457,5 +458,175 @@ test("HarnessAgentHostService rejects hung requests after requestTimeoutMs", asy
     );
   } finally {
     await host.stop();
+  }
+});
+
+test("resolveTrustedWindowsTaskkillPath and killProcessTree enforce trusted System32 path and timeout fallback", async () => {
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), "acp-win-root-"));
+  try {
+    const sys32Dir = path.join(tempRoot, "System32");
+    mkdirSync(sys32Dir, { recursive: true });
+    const fakeTaskkill = path.join(sys32Dir, "taskkill.exe");
+    writeFileSync(fakeTaskkill, "stub", "utf8");
+
+    assert.throws(
+      () => resolveTrustedWindowsTaskkillPath({}, "linux"),
+      /missing or invalid/,
+    );
+    assert.throws(
+      () => resolveTrustedWindowsTaskkillPath({ SystemRoot: "\\\\evil\\share" }, "win32"),
+      /UNC/,
+    );
+    assert.throws(
+      () =>
+        resolveTrustedWindowsTaskkillPath(
+          { SystemRoot: `${tempRoot}${path.sep}..${path.sep}${path.basename(tempRoot)}` },
+          "linux",
+        ),
+      /relative segments/,
+    );
+    assert.throws(
+      () => resolveTrustedWindowsTaskkillPath({ SystemRoot: os.tmpdir() }, "linux"),
+      /not found/,
+    );
+
+    const resolved = resolveTrustedWindowsTaskkillPath(
+      { SystemRoot: tempRoot },
+      process.platform,
+    );
+    assert.equal(resolved, path.normalize(fakeTaskkill));
+
+    const calls = [];
+    const killSignals = [];
+    const fakeChild = {
+      pid: 43210,
+      exitCode: null,
+      signalCode: null,
+      kill: (sig) => {
+        killSignals.push(sig);
+        return true;
+      },
+      once: () => undefined,
+      off: () => undefined,
+    };
+
+    await killProcessTree(fakeChild, 1250, {
+      platform: "win32",
+      env: { SystemRoot: tempRoot },
+      execFileImpl: async (file, args, execOpts) => {
+        calls.push({ file, args, execOpts });
+      },
+    });
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].file, path.normalize(fakeTaskkill));
+    assert.deepEqual(calls[0].args, ["/F", "/T", "/PID", "43210"]);
+    assert.deepEqual(calls[0].execOpts, {
+      shell: false,
+      windowsHide: true,
+      timeout: 1250,
+    });
+    assert.deepEqual(killSignals, []);
+
+    await killProcessTree(fakeChild, 750, {
+      platform: "win32",
+      env: { SystemRoot: tempRoot },
+      execFileImpl: async () => {
+        throw new Error("ETIMEDOUT");
+      },
+    });
+    assert.deepEqual(killSignals, ["SIGKILL"]);
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("resolveSafeBinaryPath skips or rejects Windows .cmd/.bat shims without shell execution", () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "acp-shim-test-"));
+  const exeDir = mkdtempSync(path.join(os.tmpdir(), "acp-exe-test-"));
+  try {
+    const cmdPath = path.join(tempDir, "harness-shim.cmd");
+    const batPath = path.join(tempDir, "harness-shim.bat");
+    const exePath = path.join(exeDir, "harness-shim.exe");
+    writeFileSync(cmdPath, "@echo off\r\n", "utf8");
+    writeFileSync(batPath, "@echo off\r\n", "utf8");
+    writeFileSync(exePath, "exe-placeholder", "utf8");
+    if (process.platform !== "win32") {
+      chmodSync(cmdPath, 0o755);
+      chmodSync(batPath, 0o755);
+      chmodSync(exePath, 0o755);
+    }
+
+    assert.throws(
+      () => resolveSafeBinaryPath(cmdPath, undefined, { platform: "win32" }),
+      /\.cmd\/\.bat/,
+    );
+    assert.throws(
+      () => resolveSafeBinaryPath(batPath, undefined, { platform: "win32" }),
+      /\.cmd\/\.bat/,
+    );
+    assert.throws(
+      () =>
+        resolveSafeBinaryPath("harness-shim", tempDir, {
+          platform: "win32",
+          pathext: ".COM;.EXE;.BAT;.CMD",
+        }),
+      /\.cmd\/\.bat/,
+    );
+
+    const resolvedExe = resolveSafeBinaryPath(
+      "harness-shim",
+      [tempDir, exeDir].join(path.delimiter),
+      {
+        platform: "win32",
+        pathext: ".CMD;.BAT;.EXE",
+      },
+    );
+    assert.equal(resolvedExe, path.normalize(exePath));
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+    rmSync(exeDir, { recursive: true, force: true });
+  }
+});
+
+test("HarnessAgentHostService resets state to idle when spawn() throws synchronously", async () => {
+  const invalidArgHost = new HarnessAgentHostService({
+    command: process.execPath,
+    args: ["\0"],
+    cwd: repoRoot,
+  });
+
+  await assert.rejects(() => invalidArgHost.start(), /null byte/i);
+  assert.equal(invalidArgHost.isRunning, false);
+  assert.equal(invalidArgHost.pid, undefined);
+  await assert.rejects(() => invalidArgHost.start(), /null byte/i);
+
+  let spawnAttempts = 0;
+  const retryHost = new HarnessAgentHostService({
+    command: process.execPath,
+    args: [mockAgentPath],
+    cwd: repoRoot,
+    spawnProcess: (file, args, options) => {
+      spawnAttempts += 1;
+      if (spawnAttempts === 1) {
+        const err = new Error("spawn EINVAL");
+        err.code = "EINVAL";
+        throw err;
+      }
+      return spawn(file, args, options);
+    },
+  });
+
+  try {
+    await assert.rejects(() => retryHost.start(), /EINVAL/);
+    assert.equal(retryHost.isRunning, false);
+    assert.equal(retryHost.pid, undefined);
+
+    await retryHost.start();
+    assert.equal(retryHost.isRunning, true);
+    const init = await retryHost.initialize();
+    assert.equal(init.protocolVersion, 1);
+  } finally {
+    await retryHost.stop();
   }
 });

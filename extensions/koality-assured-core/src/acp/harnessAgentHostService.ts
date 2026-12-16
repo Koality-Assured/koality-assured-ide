@@ -102,6 +102,7 @@ export interface HarnessAgentHostOptions {
   readonly killGraceTimeoutMs?: number;
   readonly maxFrameBytes?: number;
   readonly onPermissionRequest?: AcpPermissionRequestHandler;
+  readonly spawnProcess?: typeof spawn;
 }
 
 export interface AcpRequestOptions {
@@ -171,6 +172,7 @@ export class HarnessAgentHostService {
   private readonly requestTimeoutMs: number;
   private readonly killGraceTimeoutMs: number;
   private readonly maxFrameBytes: number;
+  private readonly spawnProcess: typeof spawn;
   private readonly emitter = new EventEmitter();
   private readonly pendingRequests = new Map<JsonRpcId, PendingRequest>();
 
@@ -195,6 +197,7 @@ export class HarnessAgentHostService {
     this.maxFrameBytes =
       options.maxFrameBytes ?? DEFAULT_MAX_NDJSON_FRAME_BYTES;
     this.permissionHandler = options.onPermissionRequest;
+    this.spawnProcess = options.spawnProcess ?? spawn;
   }
 
   get pid(): number | undefined {
@@ -248,31 +251,29 @@ export class HarnessAgentHostService {
     }
     this.state = "starting";
 
-    let resolvedBinary: string;
-    let scrubbedEnv: Record<string, string>;
+    let spawned: ChildProcess;
     try {
-      resolvedBinary = resolveSafeBinaryPath(this.command, this.pathEnv);
-      scrubbedEnv = buildScrubbedEnv(this.extraEnv, this.allowedEnvKeys);
+      const resolvedBinary = resolveSafeBinaryPath(this.command, this.pathEnv);
+      const scrubbedEnv = buildScrubbedEnv(this.extraEnv, this.allowedEnvKeys);
+      spawned = this.spawnProcess(resolvedBinary, [...this.args], {
+        cwd: this.cwd,
+        env: scrubbedEnv,
+        shell: false,
+        detached: process.platform !== "win32",
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+
+      this.child = spawned;
+      this.parser = createNdjsonLineParser({
+        maxFrameBytes: this.maxFrameBytes,
+        onMessage: (message) => this.handleIncomingMessage(message),
+        onError: (err) => this.emitError(err),
+      });
     } catch (err) {
-      this.state = "idle";
+      this.cleanupAfterExit();
       throw err;
     }
-
-    const spawned = spawn(resolvedBinary, [...this.args], {
-      cwd: this.cwd,
-      env: scrubbedEnv,
-      shell: false,
-      detached: process.platform !== "win32",
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
-
-    this.child = spawned;
-    this.parser = createNdjsonLineParser({
-      maxFrameBytes: this.maxFrameBytes,
-      onMessage: (message) => this.handleIncomingMessage(message),
-      onError: (err) => this.emitError(err),
-    });
 
     spawned.stdin?.on("error", (err) => {
       if (this.state !== "stopping") {

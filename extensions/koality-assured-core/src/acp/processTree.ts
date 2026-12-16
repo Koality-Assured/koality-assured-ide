@@ -64,20 +64,28 @@ export const AMBIENT_SECRET_ENV_KEYS: readonly string[] = [
   "DEEPSEEK_API_KEY",
 ];
 
-const WINDOWS_DEFAULT_PATHEXT = [".exe", ".com", ".bat", ".cmd"] as const;
+const WINDOWS_DEFAULT_PATHEXT = [".exe", ".com"] as const;
+const WINDOWS_BATCH_SHIM_EXTENSIONS = new Set([".bat", ".cmd"]);
+
+function isWindowsBatchShim(target: string): boolean {
+  return WINDOWS_BATCH_SHIM_EXTENSIONS.has(path.extname(target).toLowerCase());
+}
 
 function hasRelativeSegment(target: string): boolean {
   const segments = target.split(/[\\/]+/);
   return segments.some((segment) => segment === "." || segment === "..");
 }
 
-function isRegularExecutableFile(filePath: string): boolean {
+function isRegularExecutableFile(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   try {
     const stat = statSync(filePath);
     if (!stat.isFile()) {
       return false;
     }
-    if (process.platform !== "win32") {
+    if (platform !== "win32") {
       accessSync(filePath, fsConstants.X_OK);
     }
     return true;
@@ -86,22 +94,37 @@ function isRegularExecutableFile(filePath: string): boolean {
   }
 }
 
-function getWindowsPathExtensions(): readonly string[] {
-  const raw = process.env.PATHEXT;
-  if (!raw) {
-    return WINDOWS_DEFAULT_PATHEXT;
-  }
-  const exts = raw
-    .split(";")
-    .map((ext) => ext.trim().toLowerCase())
-    .filter((ext) => ext.length > 0 && ext.startsWith("."));
-  return exts.length > 0 ? exts : WINDOWS_DEFAULT_PATHEXT;
+function getWindowsPathExtensions(
+  pathextEnv: string | undefined = process.env.PATHEXT,
+): { safeExts: readonly string[]; batchExts: readonly string[] } {
+  const raw = pathextEnv;
+  const parsed = raw
+    ? raw
+        .split(";")
+        .map((ext) => ext.trim().toLowerCase())
+        .filter((ext) => ext.length > 0 && ext.startsWith("."))
+    : [...WINDOWS_DEFAULT_PATHEXT, ".bat", ".cmd"];
+
+  const safeExts = parsed.filter((ext) => !WINDOWS_BATCH_SHIM_EXTENSIONS.has(ext));
+  const batchExts = parsed.filter((ext) => WINDOWS_BATCH_SHIM_EXTENSIONS.has(ext));
+  return {
+    safeExts: safeExts.length > 0 ? safeExts : WINDOWS_DEFAULT_PATHEXT,
+    batchExts: batchExts.length > 0 ? batchExts : [".bat", ".cmd"],
+  };
+}
+
+export interface ResolveSafeBinaryOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly pathext?: string;
 }
 
 export function resolveSafeBinaryPath(
   binaryNameOrPath: string,
   pathEnv?: string,
+  options?: ResolveSafeBinaryOptions,
 ): string {
+  const platform = options?.platform ?? process.platform;
+
   if (typeof binaryNameOrPath !== "string") {
     throw new Error("Binary name or path must be a string");
   }
@@ -116,13 +139,18 @@ export function resolveSafeBinaryPath(
       `Relative path segments are not allowed in binary path: ${binaryNameOrPath}`,
     );
   }
+  if (isWindowsBatchShim(binaryNameOrPath)) {
+    throw new Error(
+      `Windows batch shims (.cmd/.bat) cannot be executed safely without a shell: ${binaryNameOrPath}. Configure the underlying .exe executable instead.`,
+    );
+  }
 
   const containsSeparator =
     binaryNameOrPath.includes("/") || binaryNameOrPath.includes("\\");
 
   if (path.isAbsolute(binaryNameOrPath)) {
     const normalized = path.normalize(binaryNameOrPath);
-    if (!isRegularExecutableFile(normalized)) {
+    if (!isRegularExecutableFile(normalized, platform)) {
       throw new Error(
         `Resolved binary path does not exist or is not an executable file: ${normalized}`,
       );
@@ -139,13 +167,17 @@ export function resolveSafeBinaryPath(
   const effectivePath =
     pathEnv ?? process.env.PATH ?? process.env.Path ?? "";
   const pathDirs = effectivePath.split(path.delimiter);
-  const candidates =
-    process.platform === "win32" && path.extname(binaryNameOrPath) === ""
-      ? [
-          binaryNameOrPath,
-          ...getWindowsPathExtensions().map((ext) => `${binaryNameOrPath}${ext}`),
-        ]
-      : [binaryNameOrPath];
+  const { safeExts, batchExts } = getWindowsPathExtensions(options?.pathext);
+  const isWinExtensionless =
+    platform === "win32" && path.extname(binaryNameOrPath) === "";
+  const candidates = isWinExtensionless
+    ? [
+        binaryNameOrPath,
+        ...safeExts.map((ext) => `${binaryNameOrPath}${ext}`),
+      ]
+    : [binaryNameOrPath];
+
+  let rejectedBatchShim: string | undefined;
 
   for (const rawDir of pathDirs) {
     const dir = rawDir.trim();
@@ -154,10 +186,25 @@ export function resolveSafeBinaryPath(
     }
     for (const candidateName of candidates) {
       const candidatePath = path.join(dir, candidateName);
-      if (isRegularExecutableFile(candidatePath)) {
+      if (isRegularExecutableFile(candidatePath, platform)) {
         return path.normalize(candidatePath);
       }
     }
+    if (isWinExtensionless && rejectedBatchShim === undefined) {
+      for (const batchExt of batchExts) {
+        const batchCandidate = path.join(dir, `${binaryNameOrPath}${batchExt}`);
+        if (isRegularExecutableFile(batchCandidate, platform)) {
+          rejectedBatchShim = path.normalize(batchCandidate);
+          break;
+        }
+      }
+    }
+  }
+
+  if (rejectedBatchShim !== undefined) {
+    throw new Error(
+      `Windows batch shims (.cmd/.bat) cannot be executed safely without a shell: ${rejectedBatchShim}. Configure the underlying .exe executable instead.`,
+    );
   }
 
   throw new Error(
@@ -300,9 +347,74 @@ function sendPosixSignal(pid: number, signal: NodeJS.Signals): void {
   }
 }
 
+export function resolveTrustedWindowsTaskkillPath(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const systemRoot = readProcessEnvCaseAware(sourceEnv, "SystemRoot");
+  if (
+    typeof systemRoot !== "string" ||
+    systemRoot.length === 0 ||
+    systemRoot.trim() !== systemRoot ||
+    systemRoot.includes("\0")
+  ) {
+    throw new Error("SystemRoot environment variable is missing or invalid");
+  }
+  if (systemRoot.startsWith("\\\\") || systemRoot.startsWith("//")) {
+    throw new Error(`SystemRoot must not be a UNC path: ${systemRoot}`);
+  }
+  if (hasRelativeSegment(systemRoot)) {
+    throw new Error(`SystemRoot must not contain relative segments: ${systemRoot}`);
+  }
+  if (!path.isAbsolute(systemRoot)) {
+    throw new Error(`SystemRoot must be an absolute local directory: ${systemRoot}`);
+  }
+  if (
+    (platform === "win32" || /^[A-Za-z]:/.test(systemRoot)) &&
+    !/^[A-Za-z]:[\\/]/.test(systemRoot)
+  ) {
+    throw new Error(`SystemRoot must be a local drive absolute path: ${systemRoot}`);
+  }
+
+  const normalizedRoot = path.normalize(systemRoot);
+  let rootStat;
+  try {
+    rootStat = statSync(normalizedRoot);
+  } catch {
+    throw new Error(`SystemRoot directory does not exist: ${normalizedRoot}`);
+  }
+  if (!rootStat.isDirectory()) {
+    throw new Error(`SystemRoot is not a directory: ${normalizedRoot}`);
+  }
+
+  const taskkillPath = path.join(normalizedRoot, "System32", "taskkill.exe");
+  let binStat;
+  try {
+    binStat = statSync(taskkillPath);
+  } catch {
+    throw new Error(`Trusted taskkill.exe not found at ${taskkillPath}`);
+  }
+  if (!binStat.isFile()) {
+    throw new Error(`Trusted taskkill.exe is not a regular file: ${taskkillPath}`);
+  }
+
+  return taskkillPath;
+}
+
+export interface KillProcessTreeOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly execFileImpl?: (
+    file: string,
+    args: readonly string[],
+    options: { shell: boolean; windowsHide: boolean; timeout: number },
+  ) => Promise<unknown>;
+}
+
 export async function killProcessTree(
   child: KillableChildProcess,
   graceTimeoutMs = DEFAULT_KILL_GRACE_TIMEOUT_MS,
+  options?: KillProcessTreeOptions,
 ): Promise<void> {
   const { pid } = child;
   if (pid === undefined) {
@@ -315,11 +427,25 @@ export async function killProcessTree(
     return;
   }
 
-  if (process.platform === "win32") {
+  const platform = options?.platform ?? process.platform;
+
+  if (platform === "win32") {
+    const effectiveTimeoutMs =
+      Number.isFinite(graceTimeoutMs) && graceTimeoutMs >= 0
+        ? Math.max(1, Math.floor(graceTimeoutMs))
+        : DEFAULT_KILL_GRACE_TIMEOUT_MS;
+    const runExecFile =
+      options?.execFileImpl ??
+      ((file, args, execOpts) => execFileAsync(file, [...args], execOpts));
     try {
-      await execFileAsync("taskkill", ["/F", "/T", "/PID", String(pid)], {
+      const taskkillPath = resolveTrustedWindowsTaskkillPath(
+        options?.env ?? process.env,
+        platform,
+      );
+      await runExecFile(taskkillPath, ["/F", "/T", "/PID", String(pid)], {
         shell: false,
         windowsHide: true,
+        timeout: effectiveTimeoutMs,
       });
     } catch {
       if (!isProcessExited(child)) {
