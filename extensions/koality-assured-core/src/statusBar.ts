@@ -96,6 +96,10 @@ export class HarnessStatusBarController implements Disposable {
     return summary;
   }
 
+  markCompacted(compactedUpToOrder: number, digestPrefix: string): void {
+    this.contextItem.tooltip = `Context compacted up to order ${compactedUpToOrder} (digest ${digestPrefix}; click to compact session)`;
+  }
+
   dispose(): void {
     if (this.disposed) {
       return;

@@ -23,11 +23,14 @@ import type {
   AcpInitializeResult,
   AcpMcpServerDescriptor,
   AcpPermissionDecision,
+  AcpPermissionOption,
   AcpPermissionRequestParams,
+  AcpPermissionToolCallSummary,
   AcpPermissionResponseResult,
   AcpPromptBlock,
   AcpSessionCloseResult,
   AcpSessionLoadResult,
+  AcpSessionNewParams,
   AcpSessionNewResult,
   AcpSessionPromptResult,
   AcpSessionUpdate,
@@ -42,6 +45,7 @@ import type {
 } from "./protocol.ts";
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+export const DEFAULT_MAX_CONCURRENT_PERMISSION_REQUESTS = 4;
 const GRACEFUL_STOP_WAIT_MS = 250;
 
 export class AcpRpcError extends Error {
@@ -101,12 +105,17 @@ export interface HarnessAgentHostOptions {
   readonly requestTimeoutMs?: number;
   readonly killGraceTimeoutMs?: number;
   readonly maxFrameBytes?: number;
+  readonly maxConcurrentPermissionRequests?: number;
   readonly onPermissionRequest?: AcpPermissionRequestHandler;
   readonly spawnProcess?: typeof spawn;
 }
 
 export interface AcpRequestOptions {
   readonly timeoutMs?: number;
+}
+
+export interface AcpNewSessionOptions extends AcpRequestOptions {
+  readonly model?: string;
 }
 
 interface PendingRequest {
@@ -116,12 +125,38 @@ interface PendingRequest {
   readonly timer?: ReturnType<typeof setTimeout>;
 }
 
+function normalizePermissionOptions(
+  rawOptions: unknown,
+): readonly AcpPermissionOption[] {
+  if (!Array.isArray(rawOptions)) {
+    return [];
+  }
+  const normalized: AcpPermissionOption[] = [];
+  for (const entry of rawOptions) {
+    if (!isPlainObject(entry)) {
+      continue;
+    }
+    if (typeof entry.optionId !== "string" || entry.optionId.trim().length === 0) {
+      continue;
+    }
+    const kind = typeof entry.kind === "string" ? entry.kind : undefined;
+    const name = typeof entry.name === "string" ? entry.name : undefined;
+    normalized.push({
+      optionId: entry.optionId,
+      ...(kind !== undefined ? { kind } : {}),
+      ...(name !== undefined ? { name } : {}),
+    });
+  }
+  return normalized;
+}
+
 function buildPermissionResponseResult(
   params: AcpPermissionRequestParams,
   decision: AcpPermissionDecision,
 ): AcpPermissionResponseResult {
+  const options = normalizePermissionOptions(params.options);
   if (decision === "deny") {
-    const rejectOption = params.options?.find(
+    const rejectOption = options.find(
       (opt) => opt.kind === "reject_once" || opt.optionId === "deny",
     );
     return rejectOption
@@ -132,7 +167,7 @@ function buildPermissionResponseResult(
       : { decision, outcome: { outcome: "cancelled" } };
   }
 
-  const matched = params.options?.find(
+  const matched = options.find(
     (opt) => opt.kind === decision || opt.optionId === decision,
   );
   return {
@@ -172,14 +207,17 @@ export class HarnessAgentHostService {
   private readonly requestTimeoutMs: number;
   private readonly killGraceTimeoutMs: number;
   private readonly maxFrameBytes: number;
+  private readonly maxConcurrentPermissionRequests: number;
   private readonly spawnProcess: typeof spawn;
   private readonly emitter = new EventEmitter();
   private readonly pendingRequests = new Map<JsonRpcId, PendingRequest>();
+  private readonly activeSessionIds = new Set<string>();
 
   private permissionHandler?: AcpPermissionRequestHandler;
   private child: ChildProcess | undefined;
   private parser: NdjsonLineParser | undefined;
   private nextRequestId = 1;
+  private pendingPermissionCount = 0;
   private state: "idle" | "starting" | "running" | "stopping" = "idle";
   private stopPromise: Promise<void> | undefined;
 
@@ -196,6 +234,12 @@ export class HarnessAgentHostService {
       options.killGraceTimeoutMs ?? DEFAULT_KILL_GRACE_TIMEOUT_MS;
     this.maxFrameBytes =
       options.maxFrameBytes ?? DEFAULT_MAX_NDJSON_FRAME_BYTES;
+    this.maxConcurrentPermissionRequests =
+      typeof options.maxConcurrentPermissionRequests === "number" &&
+      Number.isFinite(options.maxConcurrentPermissionRequests) &&
+      options.maxConcurrentPermissionRequests > 0
+        ? Math.floor(options.maxConcurrentPermissionRequests)
+        : DEFAULT_MAX_CONCURRENT_PERMISSION_REQUESTS;
     this.permissionHandler = options.onPermissionRequest;
     this.spawnProcess = options.spawnProcess ?? spawn;
   }
@@ -300,6 +344,10 @@ export class HarnessAgentHostService {
         settled = true;
         spawned.off("error", onEarlyError);
         spawned.off("exit", onEarlyExit);
+        if (this.state !== "starting" || this.child !== spawned) {
+          reject(new Error("Agent host startup aborted before spawn completed"));
+          return;
+        }
         this.state = "running";
         this.attachProcessLifecycleListeners(spawned);
         resolve();
@@ -312,7 +360,9 @@ export class HarnessAgentHostService {
         settled = true;
         spawned.off("spawn", onSpawn);
         spawned.off("exit", onEarlyExit);
-        this.cleanupAfterExit();
+        if (this.state !== "stopping") {
+          this.cleanupAfterExit(spawned);
+        }
         reject(err);
       };
 
@@ -326,7 +376,9 @@ export class HarnessAgentHostService {
         settled = true;
         spawned.off("spawn", onSpawn);
         spawned.off("error", onEarlyError);
-        this.cleanupAfterExit();
+        if (this.state !== "stopping") {
+          this.cleanupAfterExit(spawned);
+        }
         reject(
           new Error(
             `Agent process exited before startup completed (code=${String(code)}, signal=${String(signal)})`,
@@ -362,16 +414,30 @@ export class HarnessAgentHostService {
   async newSession(
     cwd: string,
     mcpServers: readonly AcpMcpServerDescriptor[] = [],
-    options?: AcpRequestOptions,
+    options?: AcpNewSessionOptions,
   ): Promise<AcpSessionNewResult> {
     if (!cwd || typeof cwd !== "string") {
       throw new Error("newSession requires a non-empty cwd string");
     }
-    return this.sendRequest<AcpSessionNewResult>(
+    const model =
+      typeof options?.model === "string" && options.model.trim().length > 0
+        ? options.model.trim()
+        : undefined;
+    const payload: AcpSessionNewParams =
+      model !== undefined ? { cwd, mcpServers, model } : { cwd, mcpServers };
+    const result = await this.sendRequest<AcpSessionNewResult>(
       "session/new",
-      { cwd, mcpServers },
+      payload,
       options,
     );
+    if (
+      result &&
+      typeof result.sessionId === "string" &&
+      result.sessionId.length > 0
+    ) {
+      this.activeSessionIds.add(result.sessionId);
+    }
+    return result;
   }
 
   async loadSession(
@@ -383,11 +449,13 @@ export class HarnessAgentHostService {
     if (!sessionId || !cwd) {
       throw new Error("loadSession requires non-empty sessionId and cwd");
     }
-    return this.sendRequest<AcpSessionLoadResult>(
+    const result = await this.sendRequest<AcpSessionLoadResult>(
       "session/load",
       { sessionId, cwd, mcpServers },
       options,
     );
+    this.activeSessionIds.add(sessionId);
+    return result;
   }
 
   async prompt(
@@ -425,20 +493,25 @@ export class HarnessAgentHostService {
     if (!sessionId) {
       throw new Error("closeSession requires a non-empty sessionId");
     }
-    return this.sendRequest<AcpSessionCloseResult>(
-      "session/close",
-      { sessionId },
-      options,
-    );
+    try {
+      return await this.sendRequest<AcpSessionCloseResult>(
+        "session/close",
+        { sessionId },
+        options,
+      );
+    } finally {
+      this.activeSessionIds.delete(sessionId);
+    }
   }
 
   async stop(): Promise<void> {
-    if (this.stopPromise) {
+    if (this.state === "stopping" && this.stopPromise !== undefined) {
       return this.stopPromise;
     }
     if (this.state === "idle" || this.child === undefined) {
       this.rejectAllPending(new Error("HarnessAgentHostService stopped"));
       this.state = "idle";
+      this.stopPromise = undefined;
       return;
     }
 
@@ -446,7 +519,8 @@ export class HarnessAgentHostService {
     this.rejectAllPending(new Error("HarnessAgentHostService stopped"));
 
     const targetChild = this.child;
-    this.stopPromise = (async () => {
+    let currentStopPromise: Promise<void> | undefined = undefined;
+    currentStopPromise = (async () => {
       try {
         if (targetChild.stdin && !targetChild.stdin.destroyed) {
           targetChild.stdin.end();
@@ -461,34 +535,47 @@ export class HarnessAgentHostService {
           await this.waitForExit(targetChild, this.killGraceTimeoutMs);
         }
       } finally {
-        this.cleanupAfterExit();
-        this.stopPromise = undefined;
+        this.cleanupAfterExit(targetChild);
+        if (this.stopPromise === currentStopPromise) {
+          this.stopPromise = undefined;
+        }
       }
     })();
 
-    return this.stopPromise;
+    this.stopPromise = currentStopPromise;
+    return currentStopPromise;
   }
 
   private attachProcessLifecycleListeners(spawned: ChildProcess): void {
     spawned.on("error", (err) => {
-      this.emitError(err);
+      if (this.child === spawned) {
+        this.emitError(err);
+      }
     });
 
     spawned.on("exit", (code, signal) => {
-      this.parser?.flush();
-      const reason = new Error(
-        `Agent process exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
-      );
-      this.rejectAllPending(reason);
-      this.cleanupAfterExit();
+      if (this.child === spawned) {
+        this.parser?.flush();
+        const reason = new Error(
+          `Agent process exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
+        );
+        this.rejectAllPending(reason);
+        this.cleanupAfterExit(spawned);
+      }
       this.emitter.emit("exit", { code, signal });
     });
   }
 
-  private cleanupAfterExit(): void {
+  private cleanupAfterExit(targetChild?: ChildProcess): void {
+    if (targetChild && this.child !== targetChild) {
+      return;
+    }
     this.child = undefined;
     this.parser = undefined;
+    this.activeSessionIds.clear();
+    this.pendingPermissionCount = 0;
     this.state = "idle";
+    this.stopPromise = undefined;
   }
 
   private waitForExit(
@@ -611,7 +698,12 @@ export class HarnessAgentHostService {
         new Error("Cannot write JSON-RPC message: agent stdin is not writable"),
       );
     }
-    const frame = encodeJsonRpcMessage(message);
+    let frame: string;
+    try {
+      frame = encodeJsonRpcMessage(message);
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
     return new Promise<void>((resolve, reject) => {
       stdin.write(frame, "utf8", (err) => {
         if (err) {
@@ -633,7 +725,7 @@ export class HarnessAgentHostService {
       : { jsonrpc: "2.0", id, result: result ?? {} };
 
     this.writeMessage(response).catch((err) => {
-      if (this.state !== "stopping") {
+      if (this.isRunning) {
         this.emitError(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -724,7 +816,11 @@ export class HarnessAgentHostService {
     }
 
     const rawParams: unknown = request.params;
-    if (!isPlainObject(rawParams) || typeof rawParams.sessionId !== "string") {
+    if (
+      !isPlainObject(rawParams) ||
+      typeof rawParams.sessionId !== "string" ||
+      rawParams.sessionId.trim().length === 0
+    ) {
       this.sendResponse(request.id, undefined, {
         code: -32602,
         message: "Invalid session/request_permission params",
@@ -732,18 +828,74 @@ export class HarnessAgentHostService {
       return;
     }
 
-    const params = rawParams as unknown as AcpPermissionRequestParams;
+    if (!this.activeSessionIds.has(rawParams.sessionId)) {
+      this.sendResponse(request.id, undefined, {
+        code: -32602,
+        message: `Unknown or inactive sessionId: ${rawParams.sessionId}`,
+      });
+      return;
+    }
+
+    const normalizedToolCall: AcpPermissionToolCallSummary | undefined = isPlainObject(
+      rawParams.toolCall,
+    )
+      ? {
+          toolCallId:
+            typeof rawParams.toolCall.toolCallId === "string"
+              ? rawParams.toolCall.toolCallId
+              : "",
+          ...(typeof rawParams.toolCall.title === "string"
+            ? { title: rawParams.toolCall.title }
+            : {}),
+          ...(typeof rawParams.toolCall.name === "string"
+            ? { name: rawParams.toolCall.name }
+            : {}),
+          ...(typeof rawParams.toolCall.kind === "string"
+            ? { kind: rawParams.toolCall.kind }
+            : {}),
+          ...(rawParams.toolCall.rawInput !== undefined
+            ? { rawInput: rawParams.toolCall.rawInput }
+            : {}),
+        }
+      : undefined;
+
+    const params: AcpPermissionRequestParams = {
+      sessionId: rawParams.sessionId,
+      ...(normalizedToolCall !== undefined ? { toolCall: normalizedToolCall } : {}),
+      ...(typeof rawParams.toolCallId === "string"
+        ? { toolCallId: rawParams.toolCallId }
+        : {}),
+      ...(typeof rawParams.name === "string" ? { name: rawParams.name } : {}),
+      ...(typeof rawParams.title === "string" ? { title: rawParams.title } : {}),
+      ...(rawParams.rawInput !== undefined ? { rawInput: rawParams.rawInput } : {}),
+      options: normalizePermissionOptions(rawParams.options),
+    };
+
+    if (this.pendingPermissionCount >= this.maxConcurrentPermissionRequests) {
+      this.sendResponse(
+        request.id,
+        buildPermissionResponseResult(params, "deny"),
+      );
+      return;
+    }
+
+    const targetChild = this.child;
+    this.pendingPermissionCount += 1;
     let responded = false;
     const respondOnce = (decision: AcpPermissionDecision): void => {
       if (responded) {
         return;
       }
       responded = true;
-      const safeDecision: AcpPermissionDecision = isValidPermissionDecision(
-        decision,
-      )
-        ? decision
-        : "deny";
+      if (!this.isRunning || this.child !== targetChild) {
+        return;
+      }
+      this.pendingPermissionCount = Math.max(0, this.pendingPermissionCount - 1);
+      const safeDecision: AcpPermissionDecision =
+        this.activeSessionIds.has(params.sessionId) &&
+        isValidPermissionDecision(decision)
+          ? decision
+          : "deny";
       this.sendResponse(
         request.id,
         buildPermissionResponseResult(params, safeDecision),

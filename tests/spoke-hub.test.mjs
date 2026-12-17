@@ -15,6 +15,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   computeSyncStatus,
+  loadSpokeCatalogSnapshot,
   SpokeCliError,
   SpokeManagerService,
 } from "../extensions/koality-assured-core/src/spokes/spokeManagerService.ts";
@@ -596,4 +597,23 @@ test("SpokeHubViewProvider drift preview and WorktreeViewProvider stale claim re
 
   spokeHub.dispose();
   worktreeView.dispose();
+});
+
+test("Nadia-06: WorktreeDiscoveryService and loadSpokeCatalogSnapshot reject UNC paths before filesystem access", async () => {
+  const uncPaths = [
+    "\\\\fileserver\\share\\workspace",
+    "//fileserver/share/workspace",
+  ];
+  const discovery = new WorktreeDiscoveryService({
+    harnessBinaryPath: "nonexistent-harness-xyz",
+  });
+  const mgr = new SpokeManagerService({
+    binaryPath: "nonexistent-harness-xyz",
+  });
+
+  for (const unc of uncPaths) {
+    await assert.rejects(() => discovery.discover(unc), /UNC/);
+    await assert.rejects(() => loadSpokeCatalogSnapshot(unc), /UNC/);
+    await assert.rejects(() => mgr.loadCatalogSnapshot(unc), /UNC/);
+  }
 });

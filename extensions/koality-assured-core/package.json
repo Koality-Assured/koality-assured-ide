@@ -81,6 +81,18 @@
       {
         "command": "koality.cancelTurn",
         "title": "Koality: Cancel Active Agent Turn"
+      },
+      {
+        "command": "koality.switchSession",
+        "title": "Koality: Switch or Resume Session"
+      },
+      {
+        "command": "koality.newSession",
+        "title": "Koality: New Chat Session"
+      },
+      {
+        "command": "koality.closeSession",
+        "title": "Koality: Close Active Session"
       }
     ],
     "configuration": {

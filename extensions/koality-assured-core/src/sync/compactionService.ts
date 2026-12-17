@@ -9,6 +9,7 @@ import type {
 
 const DEFAULT_KEEP_LAST_MESSAGES = 4;
 const DEFAULT_MAX_EXCERPT_CHARS = 1200;
+const DEFAULT_MAX_PRIOR_SUMMARY_CHARS = 16_384;
 const CANONICAL_ROLE_ORDER = ["system", "user", "assistant", "tool"] as const;
 const CITATION_PATTERN =
   /\[[^\]]+\]\([^)]+\)|https?:\/\/[^\s)>\]"']+|file:\/\/[^\s)>\]"']+|\[(?:\d+|\^[^\]]+)\]/g;
@@ -101,17 +102,55 @@ function extractRawCitations(text: string): string[] {
 }
 
 function formatPreservedContent(content: string, maxExcerptChars: number): string {
-  if (content.length <= maxExcerptChars) {
+  const limit = Math.max(0, Math.floor(maxExcerptChars));
+  if (content.length <= limit) {
     return content;
   }
-  const head = content.slice(0, maxExcerptChars);
-  const tailCitations = extractRawCitations(content.slice(maxExcerptChars)).filter(
-    (citation) => !head.includes(citation)
-  );
-  if (tailCitations.length === 0) {
-    return `${head}...`;
+  if (limit <= 3) {
+    return content.slice(0, limit);
   }
-  return `${head}... [preserved citations: ${tailCitations.join(" ")}]`;
+
+  const headBudget = limit - 3;
+  const initialHead = content.slice(0, headBudget);
+  const allCitations = extractRawCitations(content);
+  const missingCitations = allCitations.filter(
+    (citation) => !initialHead.includes(citation)
+  );
+  if (missingCitations.length === 0) {
+    return `${initialHead}...`;
+  }
+
+  const suffixPrefix = "... [preserved citations: ";
+  const suffixClose = "]";
+  const minHeadChars = limit >= 200 ? Math.floor(limit / 3) : 0;
+  const maxCitationPayloadChars =
+    limit - minHeadChars - suffixPrefix.length - suffixClose.length;
+
+  if (maxCitationPayloadChars <= 0) {
+    return `${initialHead}...`;
+  }
+
+  const kept: string[] = [];
+  let payloadLength = 0;
+  for (const citation of missingCitations) {
+    const nextLength =
+      payloadLength === 0
+        ? citation.length
+        : payloadLength + 1 + citation.length;
+    if (nextLength > maxCitationPayloadChars) {
+      continue;
+    }
+    kept.push(citation);
+    payloadLength = nextLength;
+  }
+
+  if (kept.length === 0) {
+    return `${initialHead}...`;
+  }
+
+  const suffix = `${suffixPrefix}${kept.join(" ")}${suffixClose}`;
+  const headLimit = Math.max(0, limit - suffix.length);
+  return `${content.slice(0, headLimit)}${suffix}`;
 }
 
 function formatRoleCounts(messages: readonly HarnessMessage[]): string[] {
@@ -153,6 +192,43 @@ function formatMessageEntries(
   });
 }
 
+function extractMarkdownSection(markdown: string, heading: string): string {
+  const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`(?:^|\\r?\\n)## ${escaped}\\r?\\n([\\s\\S]*?)(?=\\r?\\n## |\\s*$)`);
+  const match = markdown.match(pattern);
+  return match ? match[1].trim() : "";
+}
+
+function formatPriorCompactedContext(previousSummary: string): string[] {
+  const trimmed = previousSummary.trim();
+  if (trimmed.length === 0) {
+    return [];
+  }
+
+  let contextBody: string;
+  if (trimmed.startsWith("# Compaction Checkpoint:")) {
+    const priorBlock = extractMarkdownSection(trimmed, "Prior Compacted Summary");
+    const historyBlock = extractMarkdownSection(trimmed, "Compacted History");
+    const parts = [priorBlock, historyBlock].filter(
+      (part) => part.length > 0 && part !== "- _(none)_"
+    );
+    contextBody = parts.length > 0 ? parts.join("\n") : trimmed;
+  } else {
+    contextBody = trimmed;
+  }
+
+  const bounded =
+    contextBody.length > DEFAULT_MAX_PRIOR_SUMMARY_CHARS
+      ? formatPreservedContent(contextBody, DEFAULT_MAX_PRIOR_SUMMARY_CHARS)
+      : contextBody;
+
+  return [
+    "",
+    "## Prior Compacted Summary",
+    bounded,
+  ];
+}
+
 export function buildCanonicalCheckpointPayload(
   sessionId: string,
   compactedUpToOrder: number,
@@ -187,7 +263,15 @@ export class CompactionService {
     messages: readonly HarnessMessage[],
     options: CompactionSummaryOptions = {}
   ): CompactionSplit {
-    const sorted = [...messages].sort(
+    const afterOrder =
+      typeof options.afterOrder === "number" && Number.isFinite(options.afterOrder)
+        ? options.afterOrder
+        : undefined;
+    const eligible =
+      afterOrder !== undefined
+        ? messages.filter((message) => message.messageOrder > afterOrder)
+        : messages;
+    const sorted = [...eligible].sort(
       (a, b) => a.messageOrder - b.messageOrder || a.id.localeCompare(b.id)
     );
     const keepLastMessages =
@@ -240,6 +324,11 @@ export class CompactionService {
         : "none";
     const sessionLabel = session.title.length > 0 ? session.title : session.id;
 
+    const priorSummaryLines =
+      typeof options.previousSummary === "string"
+        ? formatPriorCompactedContext(options.previousSummary)
+        : [];
+
     const lines: string[] = [
       `# Compaction Checkpoint: ${sessionLabel}`,
       "",
@@ -249,6 +338,7 @@ export class CompactionService {
       `- **Compacted Messages:** ${compacted.length} (orders: ${orderRange}, upToOrder=${compactedUpToOrder})`,
       `- **Retained Tail Messages:** ${retained.length}`,
       `- **Token Accounting:** compacted_in=${compactedTokens.inputTokens}, compacted_out=${compactedTokens.outputTokens}, compacted_total=${compactedTokens.totalTokens}, retained_in=${retainedTokens.inputTokens}, retained_out=${retainedTokens.outputTokens}, retained_total=${retainedTokens.totalTokens}, original_total=${originalTotalTokens}`,
+      ...priorSummaryLines,
       "",
       "## Role Distribution (Compacted)",
       ...formatRoleCounts(compacted),

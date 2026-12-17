@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -15,6 +16,7 @@ import {
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const mockAgentPath = path.join(repoRoot, "tests", "fixtures", "mock-acp-agent.mjs");
+const mockCliPath = path.join(repoRoot, "tests", "fixtures", "mock-harness-cli.mjs");
 
 const HARNESS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS sessions (
@@ -378,7 +380,16 @@ test("SQLite WAL sync updates ChatViewProvider, StatusBar fuel gauge, and koalit
   assert.equal(checkpoint.sessionId, "sess-rt-1");
   assert.equal(checkpoint.compactedMessageCount, 2);
   assert.equal(checkpoint.retainedMessageCount, 4);
+  assert.equal(checkpoint.compactedUpToOrder, 2);
   assert.equal(ext.compactionService.verifyCheckpointDigest(checkpoint, ["m1", "m2"]), true);
+  assert.equal(ext.getCompactionCheckpoint("sess-rt-1")?.checkpointId, checkpoint.checkpointId);
+  assert.match(ext.statusBar.contextItem.tooltip ?? "", /compacted up to order 2/i);
+
+  const compactedUi = ext.chatViewProvider.getMessages();
+  assert.equal(compactedUi.length, 5);
+  assert.equal(compactedUi[0].role, "system");
+  assert.match(compactedUi[0].content, /Compaction Checkpoint/);
+  assert.equal(compactedUi[1].content, "Second prompt");
 
   const milestone = ext.chatViewProvider.getLatestMilestone();
   assert.ok(milestone.includes(checkpoint.checkpointId));
@@ -389,6 +400,26 @@ test("SQLite WAL sync updates ChatViewProvider, StatusBar fuel gauge, and koalit
       (msg) => msg.type === "milestone" && msg.text.includes(checkpoint.checkpointId)
     )
   );
+
+  // Repeat /compact skips already-compacted orders <= 2 and returns undefined
+  const repeatCompact = await mock.api.commands.executeCommand("koality.compactSession");
+  assert.equal(repeatCompact, undefined);
+  assert.match(ext.chatViewProvider.getLatestMilestone(), /beyond order 2/);
+
+  // Adding 2 new WAL messages enables incremental compaction up to order 4
+  const nextSynced = waitForSyncCondition(
+    ext.sessionSync,
+    (event) => event.activeMessages.length === 8
+  );
+  insertMsg.run("m7", "sess-rt-1", 7, "user", "Fourth prompt", 30, 0, null, "2026-12-16T12:00:07Z");
+  insertMsg.run("m8", "sess-rt-1", 8, "assistant", "Fourth reply", 40, 20, null, "2026-12-16T12:00:08Z");
+  await nextSynced;
+
+  const secondCheckpoint = await mock.api.commands.executeCommand("koality.compactSession");
+  assert.ok(secondCheckpoint);
+  assert.equal(secondCheckpoint.compactedMessageCount, 2);
+  assert.equal(secondCheckpoint.compactedUpToOrder, 4);
+  assert.equal(ext.compactionService.verifyCheckpointDigest(secondCheckpoint, ["m3", "m4"]), true);
 
   await deactivate();
   assert.equal(mock.statusBarItems.every((item) => item.disposed), true);
@@ -781,5 +812,737 @@ test("Hung-turn and startup cancellation recover cleanly and unblock queued prom
   assert.equal(msgs[msgs.length - 1].role, "system");
   assert.match(msgs[msgs.length - 1].content, /Workspace is not trusted/);
 
+  await deactivate();
+});
+
+test("Runtime retains agentCapabilities, forwards koality.defaultModel, and handles live config reload", async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "koality-rt-model-"));
+  const modelAgentPath = path.join(tmpDir, "model-agent.mjs");
+  writeFileSync(
+    modelAgentPath,
+    `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: true,
+          promptCapabilities: { image: true },
+          sessionCapabilities: { close: {} },
+        },
+      },
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "unsolicited-session",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "should be dropped" },
+        },
+      },
+    }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "sess-model:" + (msg.params?.model ?? "none") },
+    }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "used=" + msg.params.sessionId },
+        },
+      },
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { stopReason: "end_turn" },
+    }) + "\\n");
+  }
+});
+`,
+    "utf8",
+  );
+
+  const mock = createMockVscode({ isTrusted: true });
+  const configListeners = [];
+  let defaultModel = "claude-opus-4";
+  let binaryPath = process.execPath;
+  mock.api.window.showInformationMessage = async (message, ...items) => {
+    mock.infoMessages.push(message);
+    return items.includes("Restart Host") ? "Restart Host" : undefined;
+  };
+  mock.api.workspace = {
+    isTrusted: true,
+    onDidChangeConfiguration(listener) {
+      configListeners.push(listener);
+      return { dispose() {} };
+    },
+    getConfiguration() {
+      return {
+        get(key, fallback) {
+          if (key === "defaultModel") return defaultModel;
+          return fallback;
+        },
+        inspect(key) {
+          if (key === "harnessBinaryPath") {
+            return { key: "koality.harnessBinaryPath", defaultValue: "koality-harness", globalValue: binaryPath };
+          }
+          if (key === "permissionMode") {
+            return { key: "koality.permissionMode", defaultValue: "ask", globalValue: "ask" };
+          }
+          return undefined;
+        },
+      };
+    },
+  };
+
+  t.after(async () => {
+    await deactivate();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const ext = await activate({ subscriptions: [] }, mock.api, {
+    enableSessionSync: false,
+    acpBinaryArgs: [modelAgentPath],
+    acpCwd: repoRoot,
+  });
+
+  await ext.ensureAgentHost();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(ext.chatViewProvider.getStreamBuffer(), "");
+  assert.equal(ext.chatViewProvider.getMessages().length, 0);
+
+  await ext.chatViewProvider.submitPrompt("check model");
+  assert.equal(ext.agentCapabilities?.loadSession, true);
+  assert.equal(ext.agentCapabilities?.promptCapabilities?.image, true);
+  assert.equal(ext.getActiveSessionId(), "sess-model:claude-opus-4");
+  assert.equal(ext.chatViewProvider.getMessages()[1].content, "used=sess-model:claude-opus-4");
+
+  // Changing harnessBinaryPath while running prompts Restart Host and stops the host
+  binaryPath = "/nonexistent/updated-harness";
+  for (const listener of configListeners) {
+    listener({ affectsConfiguration: (section) => section === "koality" });
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(mock.infoMessages.some((m) => /harnessBinaryPath/.test(m)));
+  assert.equal(ext.agentHost, undefined);
+  assert.equal(ext.agentCapabilities, undefined);
+
+  await deactivate();
+});
+
+test("Runtime keeps acpSessionId and sessionSync aligned, drops unset updates, and caps turn buffer", async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "koality-rt-sync-align-"));
+  const dbPath = path.join(tmpDir, "state.db");
+  const writer = new DatabaseSync(dbPath);
+  writer.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+  writer.exec(HARNESS_SCHEMA_SQL);
+  writer
+    .prepare(
+      "INSERT INTO sessions (id, title, cwd, provider, model, busy_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+    .run("sess-db-1", "DB Session 1", repoRoot, "anthropic", "claude", "interrupt", "2026-12-16T10:00:00Z", "2026-12-16T10:00:00Z");
+  writer
+    .prepare(
+      "INSERT INTO messages (id, session_id, message_order, role, content, input_tokens, output_tokens, provider_data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+    .run("db-m1", "sess-db-1", 1, "user", "Pre-existing DB msg", 10, 5, null, "2026-12-16T10:00:01Z");
+
+  const mock = createMockVscode({ isTrusted: true });
+  t.after(async () => {
+    await deactivate();
+    if (writer.isOpen) {
+      writer.close();
+    }
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const ext = await activate({ subscriptions: [] }, mock.api, {
+    stateDbPath: dbPath,
+    acpBinaryPath: process.execPath,
+    acpBinaryArgs: [mockAgentPath],
+    acpCwd: repoRoot,
+    contextLimitTokens: 1000,
+    maxAssistantTurnChars: 45,
+  });
+
+  // Pre-populated DB hydrated on startup
+  assert.equal(ext.getActiveSessionId(), "sess-db-1");
+  assert.equal(ext.chatViewProvider.getMessages().length, 1);
+
+  // Submitting prompt creates ACP session sess-1 and binds sessionSync.activeSessionId to sess-1
+  // Even a long prompt response is capped to maxAssistantTurnChars (45)
+  const longText = "A".repeat(80);
+  await ext.chatViewProvider.submitPrompt(longText);
+  assert.equal(ext.getActiveSessionId(), "sess-1");
+
+  const msgsAfterTurn = ext.chatViewProvider.getMessages();
+  const lastAssistant = msgsAfterTurn[msgsAfterTurn.length - 1];
+  assert.equal(lastAssistant.role, "assistant");
+  assert.equal(lastAssistant.content.length, 45);
+  assert.ok(lastAssistant.content.endsWith("...[stream output truncated]"));
+
+  // WAL write to sess-db-1 while active ACP session is sess-1 must NOT clobber sess-1 transcript
+  writer
+    .prepare(
+      "INSERT INTO messages (id, session_id, message_order, role, content, input_tokens, output_tokens, provider_data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+    .run("db-m2", "sess-db-1", 2, "assistant", "Background DB write", 20, 10, null, "2026-12-16T10:00:02Z");
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(ext.getActiveSessionId(), "sess-1");
+
+  // Switching to sess-db-1 via setActiveSessionId updates UI and resets acpSessionId so next prompt does not reuse sess-1
+  ext.setActiveSessionId("sess-db-1");
+  assert.equal(ext.getActiveSessionId(), "sess-db-1");
+  assert.equal(ext.chatViewProvider.getMessages()[0].content, "Pre-existing DB msg");
+
+  await ext.chatViewProvider.submitPrompt("fresh turn after switch");
+  assert.equal(ext.getActiveSessionId(), "sess-2");
+
+  // setActiveSessionId(null) clears messages, stream, and status bar
+  ext.setActiveSessionId(null);
+  assert.equal(ext.getActiveSessionId(), null);
+  assert.deepEqual(ext.chatViewProvider.getMessages(), []);
+  assert.equal(ext.chatViewProvider.getStreamBuffer(), "");
+  assert.match(ext.statusBar.contextItem.text, /0 \/ 1000 tokens \(0%\)/);
+
+  await deactivate();
+});
+
+test("koality.switchSession, koality.newSession, and koality.closeSession manage DB and ACP sessions", async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "koality-rt-sessions-"));
+  const dbPath = path.join(tmpDir, "state.db");
+  const writer = new DatabaseSync(dbPath);
+  writer.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+  writer.exec(HARNESS_SCHEMA_SQL);
+
+  const insertSession = writer.prepare(
+    "INSERT INTO sessions (id, title, cwd, provider, model, busy_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  );
+  insertSession.run("sess-alpha", "Alpha Session", repoRoot, "anthropic", "claude", "interrupt", "2026-12-16T10:00:00Z", "2026-12-16T10:00:00Z");
+  insertSession.run("sess-beta", "Beta Session", repoRoot, "openai", "gpt-5", "queue", "2026-12-16T11:00:00Z", "2026-12-16T11:00:00Z");
+
+  const insertMsg = writer.prepare(
+    "INSERT INTO messages (id, session_id, message_order, role, content, input_tokens, output_tokens, provider_data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  );
+  insertMsg.run("a1", "sess-alpha", 1, "user", "Alpha question", 50, 0, null, "2026-12-16T10:00:01Z");
+  insertMsg.run("b1", "sess-beta", 1, "user", "Beta question", 250, 50, null, "2026-12-16T11:00:01Z");
+  insertMsg.run("b2", "sess-beta", 2, "assistant", "Beta answer", 200, 100, null, "2026-12-16T11:00:02Z");
+
+  let pickedLabel;
+  const mock = createMockVscode({ isTrusted: true });
+  const quickPickItemsSeen = [];
+  mock.api.window.showQuickPick = async (items) => {
+    quickPickItemsSeen.push(...items);
+    if (pickedLabel) {
+      return items.find((item) => (typeof item === "string" ? item === pickedLabel : item.label === pickedLabel || item.description === pickedLabel)) ?? items[0];
+    }
+    return items[0];
+  };
+
+  t.after(async () => {
+    await deactivate();
+    if (writer.isOpen) {
+      writer.close();
+    }
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const ext = await activate({ subscriptions: [] }, mock.api, {
+    stateDbPath: dbPath,
+    acpBinaryPath: process.execPath,
+    acpBinaryArgs: [mockAgentPath],
+    acpCwd: repoRoot,
+    contextLimitTokens: 1000,
+  });
+
+  // Initial active session is sess-beta (most recent updated_at)
+  assert.equal(ext.getActiveSessionId(), "sess-beta");
+  assert.match(ext.statusBar.contextItem.text, /600 \/ 1000 tokens \(60%\)/);
+
+  // Switch via QuickPick to sess-alpha
+  pickedLabel = "Alpha Session";
+  const switchedId = await mock.api.commands.executeCommand("koality.switchSession");
+  assert.equal(switchedId, "sess-alpha");
+  assert.equal(quickPickItemsSeen.length, 2);
+  assert.equal(ext.getActiveSessionId(), "sess-alpha");
+  assert.deepEqual(
+    ext.chatViewProvider.getMessages().map((m) => [m.role, m.content]),
+    [["user", "Alpha question"]]
+  );
+  assert.match(ext.statusBar.contextItem.text, /50 \/ 1000 tokens \(5%\)/);
+
+  // Ensure ACP host is running, then switch to "seeded-session" (replayed via host.loadSession)
+  await ext.ensureAgentHost();
+  const seededSwitched = await mock.api.commands.executeCommand("koality.switchSession", "seeded-session");
+  assert.equal(seededSwitched, "seeded-session");
+  assert.deepEqual(
+    ext.chatViewProvider.getMessages().map((m) => [m.role, m.content]),
+    [
+      ["user", "previous question"],
+      ["assistant", "previous answer"],
+    ]
+  );
+
+  // Start a new session without reloading extension host
+  const newSessionId = await mock.api.commands.executeCommand("koality.newSession");
+  assert.ok(typeof newSessionId === "string" && newSessionId.startsWith("sess-"));
+  assert.equal(ext.getActiveSessionId(), newSessionId);
+  assert.deepEqual(ext.chatViewProvider.getMessages(), []);
+  assert.match(ext.statusBar.contextItem.text, /0 \/ 1000 tokens \(0%\)/);
+
+  // Prompt inside the new session works
+  await ext.chatViewProvider.submitPrompt("hello new session");
+  assert.deepEqual(
+    ext.chatViewProvider.getMessages().map((m) => [m.role, m.content]),
+    [
+      ["user", "hello new session"],
+      ["assistant", "echo:hello new session"],
+    ]
+  );
+
+  // Close the active session cleanly
+  const closed = await mock.api.commands.executeCommand("koality.closeSession");
+  assert.equal(closed, true);
+  assert.equal(ext.getActiveSessionId(), null);
+  assert.deepEqual(ext.chatViewProvider.getMessages(), []);
+
+  await deactivate();
+});
+
+test("Runtime wires WorktreeDiscoveryService and SpokeManagerService across git, non-git, and CLI sync flows", async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "koality-rt-spokes-"));
+  const repoDir = path.join(tmpDir, "repo");
+  const wtDir = path.join(tmpDir, "wt-feature");
+  const nonGitDir = path.join(tmpDir, "non-git");
+  const spokeDir = path.join(tmpDir, "sec-spoke");
+
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(nonGitDir, { recursive: true });
+  mkdirSync(path.join(spokeDir, "routing"), { recursive: true });
+
+  const runGit = (cwd, args) =>
+    execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+
+  runGit(repoDir, ["init", "-b", "main"]);
+  runGit(repoDir, ["config", "user.name", "Test User"]);
+  runGit(repoDir, ["config", "user.email", "test@example.com"]);
+  writeFileSync(path.join(repoDir, "README.md"), "# Spoke Repo\n", "utf8");
+  runGit(repoDir, ["add", "README.md"]);
+  runGit(repoDir, ["commit", "-m", "chore: init"]);
+  runGit(repoDir, ["worktree", "add", "-b", "feat/runtime-wt", wtDir]);
+
+  const claimsDir = path.join(repoDir, ".git", "worktree-claims");
+  mkdirSync(claimsDir, { recursive: true });
+  writeFileSync(
+    path.join(claimsDir, "wt-feature.json"),
+    JSON.stringify({
+      slug: "wt-feature",
+      branch: "feat/runtime-wt",
+      path: wtDir,
+      areas: ["extensions/koality-assured-core"],
+      agent: "leo",
+      created_at: new Date().toISOString(),
+    }),
+    "utf8"
+  );
+
+  writeFileSync(
+    path.join(spokeDir, "routing", "areas.yaml"),
+    "areas:\n  - id: security\n    purpose: Security checks\n",
+    "utf8"
+  );
+
+  const cliConfigPath = path.join(tmpDir, "harness-cli.json");
+  writeFileSync(
+    cliConfigPath,
+    JSON.stringify({
+      harnesses: [
+        {
+          id: "core",
+          name: "Core Hub",
+          path: repoDir,
+          domain: "core",
+          registered_at: "2026-12-01T00:00:00Z",
+          last_switched_at: "2026-12-10T00:00:00Z",
+          is_active: true,
+          live: true,
+        },
+        {
+          id: "sec-spoke",
+          name: "Security Spoke",
+          path: spokeDir,
+          domain: "security",
+          registered_at: "2026-12-05T00:00:00Z",
+          last_switched_at: null,
+          is_active: false,
+          live: true,
+        },
+      ],
+      syncResults: {
+        "sec-spoke:dry": {
+          ok: true,
+          spoke: "Security Spoke",
+          spoke_id: "sec-spoke",
+          ref: "main",
+          dry_run: true,
+          updates: ["AGENTS.md"],
+          skipped_domain: [],
+          regenerated_indexes: [],
+          warnings: [],
+        },
+        "sec-spoke:apply": {
+          ok: true,
+          spoke: "Security Spoke",
+          spoke_id: "sec-spoke",
+          ref: "main",
+          dry_run: false,
+          updates: [],
+          skipped_domain: [],
+          regenerated_indexes: ["routing/area-map.md"],
+          warnings: [],
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  t.after(async () => {
+    await deactivate();
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  });
+
+  // 1. Git worktree + mock CLI discovery, switchSpoke, and syncBaseline
+  const mock = createMockVscode({ isTrusted: true });
+  mock.api.workspace.workspaceFolders = [{ uri: { fsPath: wtDir }, name: "wt-feature" }];
+  const ext = await activate({ subscriptions: [] }, mock.api, {
+    enableSessionSync: false,
+    enableSpokeDiscovery: false,
+    spokeBinaryPath: process.execPath,
+    spokeCliArgsPrefix: [mockCliPath],
+    spokeCliEnv: { MOCK_HARNESS_CONFIG: cliConfigPath },
+  });
+
+  const discoveryRes = await mock.api.commands.executeCommand("koality.refreshWorktrees");
+  assert.equal(discoveryRes.isGitRepo, true);
+  assert.equal(ext.worktreeViewProvider.getWorktrees().length, 2);
+  const activeWt = ext.worktreeViewProvider.getWorktrees().find((w) => w.active);
+  assert.equal(activeWt?.branch, "feat/runtime-wt");
+  assert.equal(activeWt?.claims.length, 1);
+  assert.match(ext.statusBar.worktreeItem.text, /wt-feature \(feat\/runtime-wt\)/);
+
+  const switched = await mock.api.commands.executeCommand("koality.switchSpoke", "sec-spoke");
+  assert.equal(switched?.id, "sec-spoke");
+  assert.match(ext.statusBar.spokeItem.text, /Security Spoke/);
+  assert.deepEqual(ext.spokeManager.getLastCatalogSnapshot()?.areaIds, ["security"]);
+
+  const syncRes = await mock.api.commands.executeCommand("koality.syncBaseline", "sec-spoke");
+  assert.equal(syncRes?.ok, true);
+  assert.equal(ext.spokeHubViewProvider.getSpokes().find((s) => s.id === "sec-spoke")?.syncStatus, "in_sync");
+  assert.ok(ext.spokeHubViewProvider.getDriftPreview("sec-spoke"));
+
+  await deactivate();
+
+  // 2. Non-git workspace degrades gracefully without crashing
+  const nonGitMock = createMockVscode({ isTrusted: true });
+  nonGitMock.api.workspace.workspaceFolders = [{ uri: { fsPath: nonGitDir }, name: "non-git" }];
+  const nonGitExt = await activate({ subscriptions: [] }, nonGitMock.api, {
+    enableSessionSync: false,
+    enableSpokeDiscovery: false,
+    spokeBinaryPath: "nonexistent-harness-xyz",
+  });
+  const nonGitRes = await nonGitMock.api.commands.executeCommand("koality.refreshWorktrees");
+  assert.equal(nonGitRes?.isGitRepo, false);
+  assert.deepEqual(nonGitExt.worktreeViewProvider.getWorktrees(), []);
+  assert.match(nonGitExt.statusBar.worktreeItem.text, /no-git/);
+
+  await deactivate();
+});
+
+test("Nadia-03/Nadia-06: Runtime gates inactive/wrong-session permissions, closes superseded sessions, handles newSession errors, and checks startingHost on config change", async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "koality-rt-nadia-"));
+  const agentPath = path.join(tmpDir, "nadia-agent.mjs");
+  writeFileSync(
+    agentPath,
+    `
+import { createInterface } from "node:readline";
+const closedSessions = [];
+let lastIdlePermDecision = null;
+let sessionSeq = 0;
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === undefined) {
+    if (msg.id === "perm-idle-sess") {
+      lastIdlePermDecision = msg.result?.decision ?? null;
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    const delay = process.argv.includes("--delay-init") ? 150 : 0;
+    const reply = () => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { close: {} },
+          },
+        },
+      }) + "\\n");
+    };
+    if (delay > 0) {
+      setTimeout(reply, delay);
+    } else {
+      reply();
+    }
+  } else if (msg.method === "session/new") {
+    if (process.env.FAIL_NEW_SESSION === "1") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32000, message: "session creation rejected" },
+      }) + "\\n");
+      return;
+    }
+    sessionSeq += 1;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "sess-n-" + sessionSeq },
+    }) + "\\n");
+  } else if (msg.method === "session/close") {
+    closedSessions.push(msg.params.sessionId);
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+  } else if (msg.method === "session/load") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: { code: -32001, message: "session not found" },
+    }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text ?? "";
+    if (text === "[get-closed]") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: JSON.stringify(closedSessions) },
+          },
+        },
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+      return;
+    }
+    if (text === "[wrong-session-perm]") {
+      // Request permission for sess-n-3 while active extension session is sess-n-2
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: "perm-wrong-sess",
+        method: "session/request_permission",
+        params: {
+          sessionId: "sess-n-3",
+          toolCall: { toolCallId: "t-wrong", name: "edit_file", rawInput: { path: "README.md" } },
+        },
+      }) + "\\n");
+      const permResp = await new Promise((resolve) => {
+        const onLine = (respLine) => {
+          const parsed = JSON.parse(respLine);
+          if (parsed.id === "perm-wrong-sess") {
+            rl.off("line", onLine);
+            resolve(parsed);
+          }
+        };
+        rl.on("line", onLine);
+      });
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "wrong-perm=" + permResp.result?.decision },
+          },
+        },
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+      return;
+    }
+    if (text === "[trigger-idle-perm]") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0",
+          id: "perm-idle-sess",
+          method: "session/request_permission",
+          params: {
+            sessionId: msg.params.sessionId,
+            toolCall: { toolCallId: "t-idle", name: "edit_file", rawInput: { path: "README.md" } },
+          },
+        }) + "\\n");
+      }, 15);
+      return;
+    }
+    if (text === "[get-idle-perm]") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "idle-perm=" + String(lastIdlePermDecision) },
+          },
+        },
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+      return;
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+  }
+});
+`,
+    "utf8"
+  );
+
+  const mock = createMockVscode({ isTrusted: true });
+  const warningPrompts = [];
+  mock.api.window.showWarningMessage = async (msg) => {
+    warningPrompts.push(msg);
+    return "Allow Once";
+  };
+
+  t.after(async () => {
+    await deactivate();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const ext = await activate({ subscriptions: [] }, mock.api, {
+    enableSessionSync: false,
+    enableSpokeDiscovery: false,
+    acpBinaryPath: process.execPath,
+    acpBinaryArgs: [agentPath],
+    acpCwd: repoRoot,
+  });
+
+  // 1. Start session, then verify wrong-session permission request fails closed without prompting
+  const s1 = await mock.api.commands.executeCommand("koality.newSession");
+  assert.equal(s1, null); // host not started yet
+  await ext.chatViewProvider.submitPrompt("hello");
+  assert.equal(ext.getActiveSessionId(), "sess-n-1");
+
+  const host = ext.agentHost;
+  assert.ok(host);
+
+  // Switch to a second session WITHOUT closing sess-n-1 via setActiveSessionId?
+  // First create sess-n-2 while keeping sess-n-1 closed via koality.newSession,
+  // and verify creating sess-n-2 closes sess-n-1 cleanly.
+  const s2 = await mock.api.commands.executeCommand("koality.newSession");
+  assert.equal(s2, "sess-n-2");
+  await ext.chatViewProvider.submitPrompt("[get-closed]");
+  const closedReply = ext.chatViewProvider.getMessages().at(-1)?.content ?? "[]";
+  assert.deepEqual(JSON.parse(closedReply), ["sess-n-1"]);
+
+  // Verify wrong-session permission request (sess-n-3 while active extension session is sess-n-2) fails closed
+  await host.newSession(repoRoot, []); // creates sess-n-3 on host without updating acpSessionId (still sess-n-2)
+  await ext.chatViewProvider.submitPrompt("[wrong-session-perm]");
+  assert.equal(ext.chatViewProvider.getMessages().at(-1)?.content, "wrong-perm=deny");
+  assert.equal(warningPrompts.length, 0);
+
+  // Verify idle permission request (activeTurn === undefined) also fails closed without prompting
+  await ext.chatViewProvider.submitPrompt("[trigger-idle-perm]");
+  await new Promise((r) => setTimeout(r, 45));
+  await ext.chatViewProvider.submitPrompt("[get-idle-perm]");
+  assert.equal(ext.chatViewProvider.getMessages().at(-1)?.content, "idle-perm=deny");
+  assert.equal(warningPrompts.length, 0);
+
+  // 3. Switching session also closes superseded sess-n-2 cleanly
+  await mock.api.commands.executeCommand("koality.switchSession", "other-local-sess");
+  const s4 = await mock.api.commands.executeCommand("koality.newSession");
+  assert.equal(s4, "sess-n-4");
+  await ext.chatViewProvider.submitPrompt("[get-closed]");
+  const closedAfterSwitch = ext.chatViewProvider.getMessages().at(-1)?.content ?? "[]";
+  assert.deepEqual(JSON.parse(closedAfterSwitch), ["sess-n-1", "sess-n-2"]);
+
+  // 4. koality.newSession catches newSession RPC failures cleanly without unhandled rejection
+  const origNewSession = host.newSession.bind(host);
+  host.newSession = async () => {
+    throw new Error("boom-new-session");
+  };
+  const failedNew = await mock.api.commands.executeCommand("koality.newSession");
+  assert.equal(failedNew, null);
+  assert.match(ext.chatViewProvider.getLatestMilestone(), /Failed to start new ACP session: boom-new-session/);
+  host.newSession = origNewSession;
+  await deactivate();
+
+  // 5. handleRuntimeConfigChange checks startingHost mid-startup and prompts Restart Host
+  const startupMock = createMockVscode({ isTrusted: true });
+  const startupConfigListeners = [];
+  let startupBinary = process.execPath;
+  startupMock.api.window.showInformationMessage = async (msg, ...items) => {
+    startupMock.infoMessages.push(msg);
+    return items.includes("Restart Host") ? "Restart Host" : undefined;
+  };
+  startupMock.api.workspace = {
+    isTrusted: true,
+    onDidChangeConfiguration(listener) {
+      startupConfigListeners.push(listener);
+      return { dispose() {} };
+    },
+    getConfiguration() {
+      return {
+        get: (_k, d) => d,
+        inspect(key) {
+          if (key === "harnessBinaryPath") {
+            return { key: "koality.harnessBinaryPath", defaultValue: "koality-harness", globalValue: startupBinary };
+          }
+          if (key === "permissionMode") {
+            return { key: "koality.permissionMode", defaultValue: "ask", globalValue: "ask" };
+          }
+          return undefined;
+        },
+      };
+    },
+  };
+
+  const startupExt = await activate({ subscriptions: [] }, startupMock.api, {
+    enableSessionSync: false,
+    enableSpokeDiscovery: false,
+    acpBinaryArgs: [agentPath, "--delay-init"],
+    acpCwd: repoRoot,
+  });
+
+  // Trigger startup, wait briefly so host is in startingHost (awaiting delayed initialize)
+  const ensurePromise = startupExt.ensureAgentHost();
+  await new Promise((r) => setTimeout(r, 30));
+  startupBinary = "/nonexistent/reloaded-harness";
+  for (const listener of startupConfigListeners) {
+    listener({ affectsConfiguration: (s) => s === "koality" });
+  }
+  await assert.rejects(() => ensurePromise, /cancelled|stopped/i);
+  assert.ok(startupMock.infoMessages.some((m) => /harnessBinaryPath/.test(m)));
   await deactivate();
 });

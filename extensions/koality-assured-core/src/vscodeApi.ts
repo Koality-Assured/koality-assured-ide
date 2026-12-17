@@ -114,6 +114,21 @@ export interface ExtensionContext {
   readonly globalStorageUri?: unknown;
 }
 
+export interface ConfigurationChangeEvent {
+  affectsConfiguration(section: string, scope?: unknown): boolean;
+}
+
+export interface WorkspaceFolder {
+  readonly uri: { readonly fsPath: string };
+  readonly name?: string;
+}
+
+export interface QuickPickItem {
+  readonly label: string;
+  readonly description?: string;
+  readonly detail?: string;
+}
+
 export interface WorkspaceConfigurationInspection<T> {
   readonly key: string;
   readonly defaultValue?: T;
@@ -142,6 +157,10 @@ export interface VscodeApi {
       items: readonly string[],
       options?: { readonly placeHolder?: string }
     ): Promise<string | undefined>;
+    showQuickPick<T extends QuickPickItem>(
+      items: readonly T[],
+      options?: { readonly placeHolder?: string }
+    ): Promise<T | undefined>;
   };
   readonly commands: {
     registerCommand(command: string, callback: (...args: unknown[]) => unknown): Disposable;
@@ -149,7 +168,9 @@ export interface VscodeApi {
   };
   readonly workspace?: {
     readonly isTrusted?: boolean;
+    readonly workspaceFolders?: readonly WorkspaceFolder[];
     readonly onDidGrantWorkspaceTrust?: Event<void>;
+    readonly onDidChangeConfiguration?: Event<ConfigurationChangeEvent>;
     getConfiguration(section?: string): WorkspaceConfiguration;
   };
   readonly EventEmitter: new <T>() => EventEmitter<T>;
