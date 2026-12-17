@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import {
   chmodSync,
   mkdirSync,
@@ -12,6 +13,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -25,6 +27,7 @@ import {
   resolveTrustedWindowsTaskkillPath,
 } from "../extensions/koality-assured-core/src/acp/processTree.ts";
 import {
+  classifyPermissionToolCall,
   createNdjsonLineParser,
   encodeJsonRpcMessage,
   NdjsonFrameError,
@@ -925,5 +928,297 @@ test("HarnessAgentHostService resets state to idle when spawn() throws synchrono
     assert.equal(init.protocolVersion, 1);
   } finally {
     await retryHost.stop();
+  }
+});
+
+function createSyntheticAcpChild(onClientJsonRpc) {
+  const child = new EventEmitter();
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  child.stdin = stdin;
+  child.stdout = stdout;
+  child.stderr = stderr;
+  child.pid = Math.floor(Math.random() * 10000) + 20000;
+  child.exitCode = null;
+  child.signalCode = null;
+  child.kill = () => {
+    if (child.exitCode === null) {
+      child.exitCode = 0;
+      void Promise.resolve().then(() => child.emit("exit", 0, null));
+    }
+    return true;
+  };
+
+  let buf = "";
+  stdin.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    const lines = buf.split("\n");
+    buf = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        continue;
+      }
+      onClientJsonRpc(JSON.parse(trimmed), {
+        send(msg) {
+          stdout.write(`${JSON.stringify(msg)}\n`);
+        },
+        child,
+      });
+    }
+  });
+  stdin.on("finish", () => {
+    if (child.exitCode === null) {
+      child.exitCode = 0;
+      void Promise.resolve().then(() => child.emit("exit", 0, null));
+    }
+  });
+
+  return child;
+}
+
+test("classifyPermissionToolCall blocks spoofed edit classifications and sanitizes metadata", () => {
+  const validEdit = classifyPermissionToolCall({
+    sessionId: "sess-1",
+    toolCall: {
+      toolCallId: "tc-1",
+      name: "edit_file",
+      kind: "edit",
+      rawInput: { path: "src/app.ts", content: "ok" },
+    },
+  });
+  assert.equal(validEdit.hostVerifiedEdit, true);
+  assert.equal(validEdit.verifiedKind, "edit");
+
+  const spoofedShell = classifyPermissionToolCall({
+    sessionId: "sess-1",
+    toolCall: {
+      toolCallId: "tc-2",
+      name: "run_shell",
+      kind: "edit",
+      rawInput: { command: "rm -rf /" },
+    },
+  });
+  assert.equal(spoofedShell.hostVerifiedEdit, false);
+  assert.equal(spoofedShell.verifiedKind, "execute");
+
+  const missingName = classifyPermissionToolCall({
+    sessionId: "sess-1",
+    toolCall: {
+      toolCallId: "tc-3",
+      kind: "edit",
+      title: "write file\n\u001b[31mFAKE\u001b[0m",
+    },
+  });
+  assert.equal(missingName.hostVerifiedEdit, false);
+  assert.equal(missingName.verifiedKind, "unknown");
+  assert.equal(missingName.toolName.includes("\n"), false);
+  assert.equal(missingName.toolName.includes("\u001b"), false);
+
+  const dangerousInputOnEditName = classifyPermissionToolCall({
+    sessionId: "sess-1",
+    toolCall: {
+      toolCallId: "tc-4",
+      name: "edit_file",
+      kind: "edit",
+      rawInput: { nested: { cmd: "id" } },
+    },
+  });
+  assert.equal(dangerousInputOnEditName.hostVerifiedEdit, false);
+  assert.equal(dangerousInputOnEditName.verifiedKind, "execute");
+});
+
+test("HarnessAgentHostService prevents stop/start lifecycle races and post-exit permission write errors", async () => {
+  // 1. stop() called mid-start preserves stopping over late spawn
+  let deferredChild;
+  const raceHost = new HarnessAgentHostService({
+    command: process.execPath,
+    spawnProcess: () => {
+      deferredChild = createSyntheticAcpChild(() => {});
+      return deferredChild;
+    },
+  });
+
+  const startPromise = raceHost.start();
+  const stopPromise = raceHost.stop();
+  deferredChild.emit("spawn");
+  await assert.rejects(() => startPromise, /aborted/i);
+  await stopPromise;
+  assert.equal(raceHost.isRunning, false);
+
+  // 2. exit-triggered start() survives original stop()'s finally cleanup
+  let spawnNum = 0;
+  const restartHost = new HarnessAgentHostService({
+    command: process.execPath,
+    spawnProcess: () => {
+      spawnNum += 1;
+      const child = createSyntheticAcpChild((msg, ctx) => {
+        if (msg.method === "initialize") {
+          ctx.send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+        }
+      });
+      void Promise.resolve().then(() => child.emit("spawn"));
+      return child;
+    },
+  });
+
+  await restartHost.start();
+  let restartedPromise;
+  restartHost.once("exit", () => {
+    if (spawnNum === 1) {
+      restartedPromise = restartHost.start();
+    }
+  });
+  await restartHost.stop();
+  assert.ok(restartedPromise);
+  await restartedPromise;
+  assert.equal(restartHost.isRunning, true);
+  assert.equal(spawnNum, 2);
+  await restartHost.stop();
+
+  // 3. late permission response after child exit does not emit spurious write errors
+  const hostErrors = [];
+  let releasePerm;
+  let synth;
+  const latePermHost = new HarnessAgentHostService({
+    command: process.execPath,
+    spawnProcess: () => {
+      synth = createSyntheticAcpChild((msg, ctx) => {
+        if (msg.method === "initialize") {
+          ctx.send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === "session/new") {
+          ctx.send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-late" } });
+        }
+      });
+      void Promise.resolve().then(() => synth.emit("spawn"));
+      return synth;
+    },
+    onPermissionRequest: () =>
+      new Promise((resolve) => {
+        releasePerm = resolve;
+      }),
+  });
+  latePermHost.on("error", (err) => hostErrors.push(err));
+
+  await latePermHost.start();
+  await latePermHost.initialize();
+  await latePermHost.newSession(repoRoot, []);
+  synth.stdout.write(
+    `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: "perm-late",
+      method: "session/request_permission",
+      params: { sessionId: "s-late", toolCall: { toolCallId: "t1", name: "edit_file" } },
+    })}\n`,
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  synth.exitCode = 1;
+  synth.emit("exit", 1, null);
+  releasePerm("allow_once");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(hostErrors, []);
+});
+
+test("HarnessAgentHostService enforces active sessionId & concurrency bounds on permissions and forwards model", async () => {
+  const sentPayloads = [];
+  const hostResponses = [];
+  const promptCalls = [];
+  const pendingPromptResolvers = [];
+  let synth;
+
+  const host = new HarnessAgentHostService({
+    command: process.execPath,
+    maxConcurrentPermissionRequests: 2,
+    spawnProcess: () => {
+      synth = createSyntheticAcpChild((msg, ctx) => {
+        sentPayloads.push(msg);
+        if (msg.id !== undefined && msg.method === undefined) {
+          hostResponses.push(msg);
+          return;
+        }
+        if (msg.method === "initialize") {
+          ctx.send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === "session/new") {
+          const idx = sentPayloads.filter((m) => m.method === "session/new").length;
+          ctx.send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: `sess-m-${idx}` } });
+        } else if (msg.method === "session/close") {
+          ctx.send({ jsonrpc: "2.0", id: msg.id, result: {} });
+        }
+      });
+      void Promise.resolve().then(() => synth.emit("spawn"));
+      return synth;
+    },
+    onPermissionRequest: (params) => {
+      promptCalls.push(params);
+      return new Promise((resolve) => {
+        pendingPromptResolvers.push(resolve);
+      });
+    },
+  });
+
+  try {
+    await host.start();
+    await host.initialize();
+
+    // def-03: model forwarded when non-empty, omitted when blank
+    const s1 = await host.newSession(repoRoot, [], { model: "claude-sonnet-4" });
+    const s2 = await host.newSession(repoRoot, [], { model: "   " });
+    assert.equal(s1.sessionId, "sess-m-1");
+    assert.equal(s2.sessionId, "sess-m-2");
+
+    const newCalls = sentPayloads.filter((m) => m.method === "session/new");
+    assert.equal(newCalls[0].params.model, "claude-sonnet-4");
+    assert.equal("model" in newCalls[1].params, false);
+
+    // Unknown sessionId fails closed with -32602 without calling onPermissionRequest
+    synth.stdout.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: "perm-unknown",
+        method: "session/request_permission",
+        params: { sessionId: "unknown-sess", toolCall: { toolCallId: "t0", name: "edit_file" } },
+      })}\n`,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(promptCalls.length, 0);
+    assert.equal(hostResponses[0].id, "perm-unknown");
+    assert.equal(hostResponses[0].error.code, -32602);
+
+    // Concurrent permission prompts capped at 2
+    for (let i = 1; i <= 3; i += 1) {
+      synth.stdout.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: `perm-${i}`,
+          method: "session/request_permission",
+          params: { sessionId: "sess-m-1", toolCall: { toolCallId: `t-${i}`, name: "edit_file" } },
+        })}\n`,
+      );
+    }
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(promptCalls.length, 2);
+    const overflowResp = hostResponses.find((r) => r.id === "perm-3");
+    assert.equal(overflowResp?.result?.decision, "deny");
+
+    // Resolve the 2 active prompts
+    pendingPromptResolvers.forEach((resolve) => resolve("allow_once"));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Closed sessionId is also rejected
+    await host.closeSession("sess-m-1");
+    synth.stdout.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: "perm-closed",
+        method: "session/request_permission",
+        params: { sessionId: "sess-m-1", toolCall: { toolCallId: "t-closed", name: "edit_file" } },
+      })}\n`,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const closedResp = hostResponses.find((r) => r.id === "perm-closed");
+    assert.equal(closedResp?.error?.code, -32602);
+  } finally {
+    await host.stop();
   }
 });

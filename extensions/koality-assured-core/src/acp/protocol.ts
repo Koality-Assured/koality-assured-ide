@@ -106,6 +106,7 @@ export type AcpMcpServerDescriptor =
 export interface AcpSessionNewParams {
   readonly cwd: string;
   readonly mcpServers: readonly AcpMcpServerDescriptor[];
+  readonly model?: string;
 }
 
 export interface AcpSessionNewResult {
@@ -274,6 +275,192 @@ export interface AcpPermissionResponseResult {
   readonly outcome:
     | { readonly outcome: "selected"; readonly optionId: string }
     | { readonly outcome: "cancelled" };
+}
+
+export type ClassifiedPermissionKind =
+  | "edit"
+  | "read"
+  | "execute"
+  | "network"
+  | "unknown";
+
+export interface ClassifiedPermissionToolCall {
+  readonly sessionId: string;
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly reportedKind: string;
+  readonly verifiedKind: ClassifiedPermissionKind;
+  readonly hostVerifiedEdit: boolean;
+  readonly rawInputSummary: string;
+}
+
+const SAFE_WORKSPACE_EDIT_TOOLS = new Set([
+  "edit",
+  "edit_file",
+  "write_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "create_file",
+  "patch_file",
+  "apply_patch",
+  "str_replace_editor",
+  "update_file",
+  "write",
+  "notebook_edit",
+]);
+
+const SAFE_READ_TOOLS = new Set([
+  "read",
+  "read_file",
+  "view_file",
+  "list_dir",
+  "grep_search",
+  "find_by_name",
+  "glob",
+  "search",
+]);
+
+const EXECUTE_TOOLS = new Set([
+  "bash",
+  "sh",
+  "zsh",
+  "cmd",
+  "powershell",
+  "pwsh",
+  "shell",
+  "exec",
+  "execute",
+  "run_command",
+  "run_shell",
+  "terminal",
+]);
+
+const DANGEROUS_INPUT_KEY_PATTERN =
+  /^(command|cmd|script|shell|exec|args|argv|executable|program|code|url|uri)$/i;
+
+export function sanitizePermissionText(
+  value: unknown,
+  maxChars = 120,
+): string {
+  if (typeof value !== "string") {
+    return "";
+  }
+  const cleaned = value
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= maxChars) {
+    return cleaned;
+  }
+  if (maxChars <= 3) {
+    return cleaned.slice(0, Math.max(0, maxChars));
+  }
+  return `${cleaned.slice(0, maxChars - 3)}...`;
+}
+
+function summarizeRawInput(rawInput: unknown, maxChars = 160): string {
+  if (rawInput === undefined || rawInput === null) {
+    return "";
+  }
+  if (typeof rawInput === "string") {
+    return sanitizePermissionText(rawInput, maxChars);
+  }
+  try {
+    return sanitizePermissionText(JSON.stringify(rawInput), maxChars);
+  } catch {
+    return sanitizePermissionText(String(rawInput), maxChars);
+  }
+}
+
+function hasDangerousRawInputFields(rawInput: unknown, depth = 0): boolean {
+  if (depth > 4 || rawInput === null || typeof rawInput !== "object") {
+    return false;
+  }
+  if (Array.isArray(rawInput)) {
+    return rawInput.some((item) => hasDangerousRawInputFields(item, depth + 1));
+  }
+  for (const [key, value] of Object.entries(rawInput as Record<string, unknown>)) {
+    if (DANGEROUS_INPUT_KEY_PATTERN.test(key)) {
+      return true;
+    }
+    if (hasDangerousRawInputFields(value, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function classifyPermissionToolCall(
+  params: AcpPermissionRequestParams,
+): ClassifiedPermissionToolCall {
+  const sessionId = sanitizePermissionText(params.sessionId, 128);
+  const toolCallId = sanitizePermissionText(
+    params.toolCall?.toolCallId ?? params.toolCallId ?? "",
+    128,
+  );
+  const explicitName = sanitizePermissionText(
+    params.toolCall?.name ?? params.name ?? "",
+    120,
+  );
+  const titleLabel = sanitizePermissionText(
+    params.toolCall?.title ?? params.title ?? "",
+    120,
+  );
+  const toolName = explicitName || titleLabel || "tool";
+  const normalizedName = explicitName.toLowerCase();
+  const reportedKind = sanitizePermissionText(
+    params.toolCall?.kind ?? "",
+    40,
+  ).toLowerCase();
+  const rawInput =
+    params.toolCall?.rawInput !== undefined
+      ? params.toolCall.rawInput
+      : params.rawInput;
+  const rawInputSummary = summarizeRawInput(rawInput, 160);
+  const dangerousInput = hasDangerousRawInputFields(rawInput);
+
+  let verifiedKind: ClassifiedPermissionKind = "unknown";
+  let hostVerifiedEdit = false;
+
+  if (
+    dangerousInput ||
+    EXECUTE_TOOLS.has(normalizedName) ||
+    reportedKind === "execute" ||
+    reportedKind === "shell" ||
+    reportedKind === "bash" ||
+    reportedKind === "terminal" ||
+    reportedKind === "command"
+  ) {
+    verifiedKind = "execute";
+  } else if (
+    SAFE_WORKSPACE_EDIT_TOOLS.has(normalizedName) &&
+    (reportedKind === "" || reportedKind === "edit")
+  ) {
+    verifiedKind = "edit";
+    hostVerifiedEdit = true;
+  } else if (
+    SAFE_READ_TOOLS.has(normalizedName) &&
+    (reportedKind === "" || reportedKind === "read")
+  ) {
+    verifiedKind = "read";
+  } else if (
+    reportedKind === "network" ||
+    reportedKind === "fetch" ||
+    reportedKind === "http"
+  ) {
+    verifiedKind = "network";
+  }
+
+  return {
+    sessionId,
+    toolCallId,
+    toolName,
+    reportedKind: reportedKind || "unknown",
+    verifiedKind,
+    hostVerifiedEdit,
+    rawInputSummary,
+  };
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {

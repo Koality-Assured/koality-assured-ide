@@ -187,7 +187,15 @@ export class CompactionService {
     messages: readonly HarnessMessage[],
     options: CompactionSummaryOptions = {}
   ): CompactionSplit {
-    const sorted = [...messages].sort(
+    const afterOrder =
+      typeof options.afterOrder === "number" && Number.isFinite(options.afterOrder)
+        ? options.afterOrder
+        : undefined;
+    const eligible =
+      afterOrder !== undefined
+        ? messages.filter((message) => message.messageOrder > afterOrder)
+        : messages;
+    const sorted = [...eligible].sort(
       (a, b) => a.messageOrder - b.messageOrder || a.id.localeCompare(b.id)
     );
     const keepLastMessages =

@@ -54,6 +54,9 @@ export interface SessionStoreSyncOptions {
   readonly dbPath?: string;
   readonly activeSessionId?: string | null;
   readonly sessionLimit?: number;
+  readonly messageLimit?: number;
+  readonly maxMessageContentChars?: number;
+  readonly maxProviderDataChars?: number;
   readonly debounceMs?: number;
 }
 
@@ -61,6 +64,7 @@ export interface CompactionSummaryOptions {
   readonly keepLastMessages?: number;
   readonly maxExcerptChars?: number;
   readonly includeToolBoundaries?: boolean;
+  readonly afterOrder?: number;
 }
 
 export interface CompactionSplit {

@@ -27,7 +27,22 @@ export interface ChatViewCallbacks {
   readonly onPromptSubmitted?: (prompt: string) => void | Promise<void>;
   readonly onCompactRequested?: () => void | Promise<void>;
   readonly onCancelRequested?: () => void | Promise<void>;
+  readonly onNewSessionRequested?: () => void | Promise<void>;
 }
+
+export interface ChatViewLimits {
+  readonly maxMessages?: number;
+  readonly maxMessageChars?: number;
+  readonly maxTranscriptChars?: number;
+  readonly maxStreamChars?: number;
+}
+
+export const DEFAULT_CHAT_MAX_MESSAGES = 200;
+export const DEFAULT_CHAT_MAX_MESSAGE_CHARS = 32_768;
+export const DEFAULT_CHAT_MAX_TRANSCRIPT_CHARS = 512_000;
+export const DEFAULT_CHAT_MAX_STREAM_CHARS = 256_000;
+const MESSAGE_TRUNCATION_NOTICE = "\n...[truncated]";
+const STREAM_TRUNCATION_NOTICE = "\n...[stream output truncated]";
 
 const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
   "&": "&amp;",
@@ -53,17 +68,76 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
 
   private readonly vscode: VscodeApi;
   private readonly callbacks: ChatViewCallbacks;
+  private readonly maxMessages: number;
+  private readonly maxMessageChars: number;
+  private readonly maxTranscriptChars: number;
+  private readonly maxStreamChars: number;
   private readonly messages: ChatMessage[] = [];
   private readonly disposables: Disposable[] = [];
   private readonly viewDisposables: Disposable[] = [];
   private view: WebviewView | undefined;
   private latestMilestone = "Ready. Type a prompt or use /compact to summarize context.";
   private streamBuffer = "";
+  private streamTruncated = false;
   private turnActive = false;
 
-  constructor(vscode: VscodeApi, callbacks: ChatViewCallbacks = {}) {
+  constructor(
+    vscode: VscodeApi,
+    callbacks: ChatViewCallbacks = {},
+    limits: ChatViewLimits = {},
+  ) {
     this.vscode = vscode;
     this.callbacks = callbacks;
+    this.maxMessages =
+      typeof limits.maxMessages === "number" &&
+      Number.isFinite(limits.maxMessages) &&
+      limits.maxMessages > 0
+        ? Math.floor(limits.maxMessages)
+        : DEFAULT_CHAT_MAX_MESSAGES;
+    this.maxMessageChars =
+      typeof limits.maxMessageChars === "number" &&
+      Number.isFinite(limits.maxMessageChars) &&
+      limits.maxMessageChars > 0
+        ? Math.floor(limits.maxMessageChars)
+        : DEFAULT_CHAT_MAX_MESSAGE_CHARS;
+    this.maxTranscriptChars =
+      typeof limits.maxTranscriptChars === "number" &&
+      Number.isFinite(limits.maxTranscriptChars) &&
+      limits.maxTranscriptChars > 0
+        ? Math.floor(limits.maxTranscriptChars)
+        : DEFAULT_CHAT_MAX_TRANSCRIPT_CHARS;
+    this.maxStreamChars =
+      typeof limits.maxStreamChars === "number" &&
+      Number.isFinite(limits.maxStreamChars) &&
+      limits.maxStreamChars > 0
+        ? Math.floor(limits.maxStreamChars)
+        : DEFAULT_CHAT_MAX_STREAM_CHARS;
+  }
+
+  private clampMessageContent(content: string): string {
+    if (content.length <= this.maxMessageChars) {
+      return content;
+    }
+    if (this.maxMessageChars <= MESSAGE_TRUNCATION_NOTICE.length) {
+      return content.slice(0, this.maxMessageChars);
+    }
+    return `${content.slice(0, this.maxMessageChars - MESSAGE_TRUNCATION_NOTICE.length)}${MESSAGE_TRUNCATION_NOTICE}`;
+  }
+
+  private enforceTranscriptBounds(): void {
+    while (this.messages.length > this.maxMessages) {
+      this.messages.shift();
+    }
+    let totalChars = 0;
+    for (const msg of this.messages) {
+      totalChars += msg.content.length;
+    }
+    while (this.messages.length > 1 && totalChars > this.maxTranscriptChars) {
+      const removed = this.messages.shift();
+      if (removed) {
+        totalChars -= removed.content.length;
+      }
+    }
   }
 
   private disposeViewSubscriptions(): void {
@@ -105,21 +179,31 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
   }
 
   appendMessage(role: ChatMessage["role"], content: string): void {
-    this.messages.push({ role, content });
+    const boundedContent = this.clampMessageContent(content);
+    this.messages.push({ role, content: boundedContent });
+    this.enforceTranscriptBounds();
     if (this.view) {
       void this.view.webview.postMessage({
         type: "message",
         role,
-        content,
+        content: boundedContent,
       });
     }
   }
 
   replaceMessages(messages: readonly ChatMessage[]): void {
     this.messages.length = 0;
-    for (const msg of messages) {
-      this.messages.push({ role: msg.role, content: msg.content });
+    const tail =
+      messages.length > this.maxMessages
+        ? messages.slice(messages.length - this.maxMessages)
+        : messages;
+    for (const msg of tail) {
+      this.messages.push({
+        role: msg.role,
+        content: this.clampMessageContent(msg.content),
+      });
     }
+    this.enforceTranscriptBounds();
     if (this.view) {
       void this.view.webview.postMessage({
         type: "replaceMessages",
@@ -186,17 +270,39 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
   }
 
   appendStreamChunk(chunk: string): void {
-    this.streamBuffer += chunk;
+    if (!chunk || this.streamTruncated) {
+      return;
+    }
+    let delta = chunk;
+    if (this.maxStreamChars <= STREAM_TRUNCATION_NOTICE.length) {
+      const remaining = Math.max(0, this.maxStreamChars - this.streamBuffer.length);
+      if (chunk.length > remaining) {
+        delta = chunk.slice(0, remaining);
+        this.streamTruncated = true;
+      }
+    } else {
+      const maxPayloadChars = this.maxStreamChars - STREAM_TRUNCATION_NOTICE.length;
+      if (this.streamBuffer.length + chunk.length > maxPayloadChars) {
+        const room = Math.max(0, maxPayloadChars - this.streamBuffer.length);
+        delta = `${chunk.slice(0, room)}${STREAM_TRUNCATION_NOTICE}`;
+        this.streamTruncated = true;
+      }
+    }
+    if (!delta) {
+      return;
+    }
+    this.streamBuffer += delta;
     if (this.view) {
       void this.view.webview.postMessage({
         type: "streamChunk",
-        chunk,
+        chunk: delta,
       });
     }
   }
 
   clearStream(): void {
     this.streamBuffer = "";
+    this.streamTruncated = false;
     if (this.view) {
       void this.view.webview.postMessage({
         type: "streamClear",
@@ -218,9 +324,17 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
 
   renderHtml(options: ChatRenderOptions = {}): string {
     const nonce = options.nonce ?? createCspNonce();
-    const messages = options.messages ?? this.messages;
+    const rawMessages = options.messages ?? this.messages;
+    const messages =
+      rawMessages.length > this.maxMessages
+        ? rawMessages.slice(rawMessages.length - this.maxMessages)
+        : rawMessages;
     const milestone = options.milestone ?? this.latestMilestone;
-    const streamText = options.streamText ?? this.streamBuffer;
+    const rawStreamText = options.streamText ?? this.streamBuffer;
+    const streamText =
+      rawStreamText.length > this.maxStreamChars
+        ? `${rawStreamText.slice(0, Math.max(0, this.maxStreamChars - STREAM_TRUNCATION_NOTICE.length))}${STREAM_TRUNCATION_NOTICE}`
+        : rawStreamText;
     const turnActive = options.turnActive ?? this.turnActive;
 
     const renderedMessages = messages
@@ -228,7 +342,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
         (msg) =>
           `<article class="message message-${escapeHtml(msg.role)}" aria-label="${escapeHtml(msg.role)} message">` +
           `<header class="message-role">${escapeHtml(msg.role)}</header>` +
-          `<div class="message-body">${escapeHtml(msg.content)}</div>` +
+          `<div class="message-body">${escapeHtml(this.clampMessageContent(msg.content))}</div>` +
           `</article>`
       )
       .join("\n");
@@ -286,6 +400,11 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       margin: 0;
       font-size: 13px;
       font-weight: 600;
+    }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
     }
     .transcript {
       flex: 1;
@@ -379,7 +498,10 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
 <body>
   <header class="header-bar">
     <h1 class="header-title">Koality Agent Chat &amp; REPL</h1>
-    <button type="button" id="compact-btn" class="btn-secondary" title="Compact session context">/compact</button>
+    <div class="header-actions">
+      <button type="button" id="new-session-btn" class="btn-secondary" title="Start a new chat session">New</button>
+      <button type="button" id="compact-btn" class="btn-secondary" title="Compact session context">/compact</button>
+    </div>
   </header>
 
   <div id="status-milestones" class="sr-only" aria-live="polite" aria-atomic="true">${escapeHtml(milestone)}</div>
@@ -409,14 +531,39 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       const vscode = typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : null;
       const form = document.getElementById("composer-form");
       const input = document.getElementById("prompt-input");
+      const newSessionBtn = document.getElementById("new-session-btn");
       const compactBtn = document.getElementById("compact-btn");
       const cancelBtn = document.getElementById("cancel-btn");
       const transcript = document.getElementById("transcript");
       const streamOutput = document.getElementById("stream-output");
       const milestoneRegion = document.getElementById("status-milestones");
       const milestoneHint = document.querySelector(".milestone-hint");
+      const MAX_TRANSCRIPT_NODES = ${this.maxMessages};
+      const MAX_STREAM_CHARS = ${this.maxStreamChars};
+      const STREAM_TRUNCATION_NOTICE = ${JSON.stringify(STREAM_TRUNCATION_NOTICE)};
+      let streamTruncated = ${JSON.stringify(this.streamTruncated)};
+
+      function pruneTranscriptNodes() {
+        if (!transcript) {
+          return;
+        }
+        if (typeof transcript.removeChild === "function") {
+          while (transcript.children && transcript.children.length > MAX_TRANSCRIPT_NODES) {
+            const oldest = transcript.firstChild || transcript.children[0];
+            if (!oldest) {
+              break;
+            }
+            transcript.removeChild(oldest);
+          }
+        } else if (Array.isArray(transcript.children) && transcript.children.length > MAX_TRANSCRIPT_NODES) {
+          transcript.children.splice(0, transcript.children.length - MAX_TRANSCRIPT_NODES);
+        }
+      }
 
       function appendMessageNode(role, content) {
+        if (!transcript) {
+          return;
+        }
         const article = document.createElement("article");
         article.className = "message message-" + role;
         const header = document.createElement("header");
@@ -428,6 +575,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
         article.appendChild(header);
         article.appendChild(body);
         transcript.appendChild(article);
+        pruneTranscriptNodes();
       }
 
       if (form && input) {
@@ -441,6 +589,10 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
             if (vscode) {
               vscode.postMessage({ type: "compact" });
             }
+          } else if (text === "/new") {
+            if (vscode) {
+              vscode.postMessage({ type: "newSession" });
+            }
           } else {
             if (vscode) {
               vscode.postMessage({ type: "prompt", text: text });
@@ -449,6 +601,14 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
             }
           }
           input.value = "";
+        });
+      }
+
+      if (newSessionBtn) {
+        newSessionBtn.addEventListener("click", function () {
+          if (vscode) {
+            vscode.postMessage({ type: "newSession" });
+          }
         });
       }
 
@@ -480,7 +640,22 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
           appendMessageNode(String(msg.role || "assistant"), msg.content);
         } else if (msg.type === "replaceMessages" && Array.isArray(msg.messages) && transcript) {
           transcript.textContent = "";
-          for (const item of msg.messages) {
+          if (typeof transcript.removeChild === "function") {
+            while (transcript.children && transcript.children.length > 0) {
+              const child = transcript.firstChild || transcript.children[0];
+              if (!child) {
+                break;
+              }
+              transcript.removeChild(child);
+            }
+          } else if (Array.isArray(transcript.children)) {
+            transcript.children.length = 0;
+          }
+          const boundedItems =
+            msg.messages.length > MAX_TRANSCRIPT_NODES
+              ? msg.messages.slice(msg.messages.length - MAX_TRANSCRIPT_NODES)
+              : msg.messages;
+          for (const item of boundedItems) {
             if (item && typeof item.content === "string") {
               appendMessageNode(String(item.role || "assistant"), item.content);
             }
@@ -495,9 +670,28 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
         } else if (msg.type === "turnState" && typeof msg.active === "boolean" && cancelBtn) {
           cancelBtn.disabled = !msg.active;
         } else if (msg.type === "streamChunk" && typeof msg.chunk === "string" && streamOutput) {
-          streamOutput.textContent += msg.chunk;
+          if (!streamTruncated && msg.chunk.length > 0) {
+            const current = streamOutput.textContent || "";
+            if (MAX_STREAM_CHARS <= STREAM_TRUNCATION_NOTICE.length) {
+              const remaining = Math.max(0, MAX_STREAM_CHARS - current.length);
+              streamOutput.textContent = current + msg.chunk.slice(0, remaining);
+              if (msg.chunk.length > remaining) {
+                streamTruncated = true;
+              }
+            } else {
+              const maxPayload = MAX_STREAM_CHARS - STREAM_TRUNCATION_NOTICE.length;
+              if (current.length + msg.chunk.length > maxPayload) {
+                const room = Math.max(0, maxPayload - current.length);
+                streamOutput.textContent = current + msg.chunk.slice(0, room) + STREAM_TRUNCATION_NOTICE;
+                streamTruncated = true;
+              } else {
+                streamOutput.textContent = current + msg.chunk;
+              }
+            }
+          }
         } else if (msg.type === "streamClear" && streamOutput) {
           streamOutput.textContent = "";
+          streamTruncated = false;
         }
       });
     })();
@@ -511,6 +705,14 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       return;
     }
     const msg = raw as { type?: unknown; text?: unknown };
+    if (msg.type === "newSession") {
+      if (this.callbacks.onNewSessionRequested) {
+        await this.callbacks.onNewSessionRequested();
+      } else {
+        await this.vscode.commands.executeCommand("koality.newSession");
+      }
+      return;
+    }
     if (msg.type === "compact") {
       if (this.callbacks.onCompactRequested) {
         await this.callbacks.onCompactRequested();

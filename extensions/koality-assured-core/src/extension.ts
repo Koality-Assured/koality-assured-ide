@@ -1,7 +1,9 @@
 import process from "node:process";
 import { HarnessAgentHostService } from "./acp/harnessAgentHostService.ts";
 import {
+  classifyPermissionToolCall,
   isPlainObject,
+  type AcpAgentCapabilities,
   type AcpPermissionDecision,
   type AcpPermissionRequestParams,
   type AcpSessionPromptResult,
@@ -9,17 +11,29 @@ import {
   type AcpToolCallStatusUpdate,
   type AcpToolCallUpdate,
 } from "./acp/protocol.ts";
+import { SpokeManagerService } from "./spokes/spokeManagerService.ts";
+import type { SpokeSyncResult, WorktreeDiscoveryResult } from "./spokes/spokeTypes.ts";
+import { WorktreeDiscoveryService } from "./spokes/worktreeDiscoveryService.ts";
 import { HarnessStatusBarController } from "./statusBar.ts";
 import { CompactionService } from "./sync/compactionService.ts";
 import { SessionStoreSyncService } from "./sync/sessionStoreSyncService.ts";
-import type { CompactionCheckpoint, HarnessMessage } from "./sync/sessionStoreTypes.ts";
-import { ChatViewProvider, type ChatMessage } from "./views/chatViewProvider.ts";
-import { SpokeHubViewProvider } from "./views/spokeHubViewProvider.ts";
+import type {
+  CompactionCheckpoint,
+  HarnessMessage,
+  HarnessSession,
+} from "./sync/sessionStoreTypes.ts";
+import {
+  ChatViewProvider,
+  DEFAULT_CHAT_MAX_STREAM_CHARS,
+  type ChatMessage,
+} from "./views/chatViewProvider.ts";
+import { SpokeHubViewProvider, type SpokeEntry } from "./views/spokeHubViewProvider.ts";
 import { WorktreeViewProvider } from "./views/worktreeViewProvider.ts";
 import {
   resolveVscodeApi,
   type Disposable,
   type ExtensionContext,
+  type QuickPickItem,
   type VscodeApi,
   type WorkspaceConfiguration,
 } from "./vscodeApi.ts";
@@ -28,15 +42,26 @@ const DEFAULT_CONTEXT_LIMIT_TOKENS = 128_000;
 const DEFAULT_ACP_BINARY = "koality-harness";
 const DEFAULT_ACP_ARGS: readonly string[] = ["acp"];
 const DEFAULT_CANCEL_GRACE_TIMEOUT_MS = 2_000;
+const MAX_CONCURRENT_INTERACTIVE_PROMPTS = 4;
+const VALID_PERMISSION_MODES = new Set(["ask", "auto-edit", "yolo"]);
+const TURN_STREAM_TRUNCATION_NOTICE = "\n...[stream output truncated]";
+
+let activeInteractivePermissionPrompts = 0;
 
 export interface ActivateOptions {
   readonly stateDbPath?: string;
   readonly acpBinaryPath?: string;
   readonly acpBinaryArgs?: readonly string[];
   readonly acpCwd?: string;
+  readonly workspaceRoot?: string;
+  readonly spokeBinaryPath?: string;
+  readonly spokeCliArgsPrefix?: readonly string[];
+  readonly spokeCliEnv?: Readonly<Record<string, string | undefined>>;
+  readonly enableSpokeDiscovery?: boolean;
   readonly contextLimitTokens?: number;
   readonly enableSessionSync?: boolean;
   readonly cancelGraceTimeoutMs?: number;
+  readonly maxAssistantTurnChars?: number;
 }
 
 export interface ActivatedExtension {
@@ -46,10 +71,14 @@ export interface ActivatedExtension {
   readonly worktreeViewProvider: WorktreeViewProvider;
   readonly sessionSync: SessionStoreSyncService;
   readonly compactionService: CompactionService;
+  readonly spokeManager: SpokeManagerService;
+  readonly worktreeDiscovery: WorktreeDiscoveryService;
   readonly agentHost?: HarnessAgentHostService;
+  readonly agentCapabilities?: AcpAgentCapabilities;
   ensureAgentHost(): Promise<HarnessAgentHostService>;
   getActiveSessionId(): string | null;
   setActiveSessionId(sessionId: string | null): void;
+  getCompactionCheckpoint(sessionId: string): CompactionCheckpoint | undefined;
 }
 
 const activeDisposables: Disposable[] = [];
@@ -126,32 +155,48 @@ export async function resolvePermissionDecision(
   params: AcpPermissionRequestParams
 ): Promise<AcpPermissionDecision> {
   const workspaceTrusted = vscode.workspace?.isTrusted === true;
+  const classified = classifyPermissionToolCall(params);
+
   if (workspaceTrusted && permissionMode === "yolo") {
     return "allow_session";
   }
-  if (workspaceTrusted && permissionMode === "auto-edit" && params.toolCall?.kind === "edit") {
+  if (workspaceTrusted && permissionMode === "auto-edit" && classified.hostVerifiedEdit) {
     return "allow_once";
   }
 
-  const toolLabel =
-    params.toolCall?.title ||
-    params.toolCall?.name ||
-    params.title ||
-    params.name ||
-    "tool invocation";
-  const selection = await vscode.window.showWarningMessage(
-    `Allow Koality Harness to execute ${toolLabel}?`,
-    "Allow Once",
-    "Allow Session",
-    "Deny"
-  );
-  if (selection === "Allow Once") {
-    return "allow_once";
+  if (activeInteractivePermissionPrompts >= MAX_CONCURRENT_INTERACTIVE_PROMPTS) {
+    return "deny";
   }
-  if (selection === "Allow Session") {
-    return "allow_session";
+
+  activeInteractivePermissionPrompts += 1;
+  try {
+    const kindLabel =
+      classified.verifiedKind !== "unknown"
+        ? classified.verifiedKind
+        : classified.reportedKind;
+    const rawInputPart = classified.rawInputSummary
+      ? ` args=${classified.rawInputSummary}`
+      : "";
+    const sessionPart = classified.sessionId || "unknown";
+    const selection = await vscode.window.showWarningMessage(
+      `Allow Koality Harness to execute "${classified.toolName}" [kind=${kindLabel}, session=${sessionPart}]${rawInputPart}?`,
+      "Allow Once",
+      "Allow Session",
+      "Deny"
+    );
+    if (selection === "Allow Once") {
+      return "allow_once";
+    }
+    if (selection === "Allow Session") {
+      return "allow_session";
+    }
+    return "deny";
+  } finally {
+    activeInteractivePermissionPrompts = Math.max(
+      0,
+      activeInteractivePermissionPrompts - 1
+    );
   }
-  return "deny";
 }
 
 export async function activate(
@@ -160,25 +205,8 @@ export async function activate(
   options: ActivateOptions = {}
 ): Promise<ActivatedExtension> {
   const vscode = await resolveVscodeApi(vscodeOverride);
-  const koalityConfig = vscode.workspace?.getConfiguration("koality");
   const isWorkspaceTrusted = (): boolean => vscode.workspace?.isTrusted === true;
-  const initialWorkspaceTrusted = isWorkspaceTrusted();
 
-  const resolvedStateDbPath =
-    normalizeNonEmptyString(options.stateDbPath) ??
-    (initialWorkspaceTrusted
-      ? readTrustedApplicationConfigString(koalityConfig, "stateDbPath", initialWorkspaceTrusted)
-      : undefined);
-  const resolvedAcpBinary =
-    normalizeNonEmptyString(options.acpBinaryPath) ??
-    (initialWorkspaceTrusted
-      ? readTrustedApplicationConfigString(
-          koalityConfig,
-          "harnessBinaryPath",
-          initialWorkspaceTrusted
-        )
-      : undefined) ??
-    DEFAULT_ACP_BINARY;
   const resolvedAcpArgs = options.acpBinaryArgs ?? DEFAULT_ACP_ARGS;
   const resolvedAcpCwd = normalizeNonEmptyString(options.acpCwd) ?? process.cwd();
   const contextLimitTokens =
@@ -194,13 +222,68 @@ export async function activate(
     options.cancelGraceTimeoutMs > 0
       ? Math.floor(options.cancelGraceTimeoutMs)
       : DEFAULT_CANCEL_GRACE_TIMEOUT_MS;
-  const configuredPermissionMode =
-    readTrustedApplicationConfigString(
-      koalityConfig,
-      "permissionMode",
-      initialWorkspaceTrusted
-    ) ?? "ask";
-  const permissionMode = initialWorkspaceTrusted ? configuredPermissionMode : "ask";
+  const maxAssistantTurnChars =
+    typeof options.maxAssistantTurnChars === "number" &&
+    Number.isFinite(options.maxAssistantTurnChars) &&
+    options.maxAssistantTurnChars > 0
+      ? Math.floor(options.maxAssistantTurnChars)
+      : DEFAULT_CHAT_MAX_STREAM_CHARS;
+
+  let lastWarnedPermissionMode: string | undefined;
+  const readRuntimeConfig = (): {
+    readonly stateDbPath: string | undefined;
+    readonly acpBinary: string;
+    readonly defaultModel: string | undefined;
+    readonly permissionMode: string;
+  } => {
+    const trusted = isWorkspaceTrusted();
+    const koalityConfig = vscode.workspace?.getConfiguration("koality");
+    const stateDbPath =
+      normalizeNonEmptyString(options.stateDbPath) ??
+      (trusted
+        ? readTrustedApplicationConfigString(koalityConfig, "stateDbPath", trusted)
+        : undefined);
+    const acpBinary =
+      normalizeNonEmptyString(options.acpBinaryPath) ??
+      (trusted
+        ? readTrustedApplicationConfigString(koalityConfig, "harnessBinaryPath", trusted)
+        : undefined) ??
+      DEFAULT_ACP_BINARY;
+    const defaultModel = normalizeNonEmptyString(
+      koalityConfig?.get<string>("defaultModel", "")
+    );
+    const rawPermissionMode =
+      readTrustedApplicationConfigString(koalityConfig, "permissionMode", trusted) ?? "ask";
+
+    let permissionMode = "ask";
+    if (trusted) {
+      if (VALID_PERMISSION_MODES.has(rawPermissionMode)) {
+        permissionMode = rawPermissionMode;
+        lastWarnedPermissionMode = undefined;
+      } else {
+        if (lastWarnedPermissionMode !== rawPermissionMode) {
+          lastWarnedPermissionMode = rawPermissionMode;
+          void vscode.window.showWarningMessage(
+            `Invalid koality.permissionMode "${rawPermissionMode}"; falling back to "ask".`
+          );
+        }
+        permissionMode = "ask";
+      }
+    }
+
+    return {
+      stateDbPath,
+      acpBinary,
+      defaultModel,
+      permissionMode,
+    };
+  };
+
+  const initialConfig = readRuntimeConfig();
+  let currentStateDbPath = initialConfig.stateDbPath;
+  let currentAcpBinary = initialConfig.acpBinary;
+  let currentDefaultModel = initialConfig.defaultModel;
+  let currentPermissionMode = initialConfig.permissionMode;
 
   const statusBar = trackDisposable(context, new HarnessStatusBarController(vscode));
   statusBar.updateContextUsage(0, contextLimitTokens);
@@ -211,10 +294,33 @@ export async function activate(
   const sessionSync = trackDisposable(
     context,
     new SessionStoreSyncService({
-      dbPath: resolvedStateDbPath,
+      dbPath: currentStateDbPath,
     })
   );
   const compactionService = new CompactionService();
+  const enableSpokeDiscovery = options.enableSpokeDiscovery ?? true;
+  const resolveWorkspaceRoot = (): string =>
+    normalizeNonEmptyString(options.workspaceRoot) ??
+    normalizeNonEmptyString(vscode.workspace?.workspaceFolders?.[0]?.uri.fsPath) ??
+    resolvedAcpCwd;
+
+  const buildSpokeManager = (binaryPath: string): SpokeManagerService =>
+    new SpokeManagerService({
+      binaryPath: normalizeNonEmptyString(options.spokeBinaryPath) ?? binaryPath,
+      argsPrefix: options.spokeCliArgsPrefix,
+      cwd: resolveWorkspaceRoot(),
+      env: options.spokeCliEnv,
+    });
+
+  const buildWorktreeDiscovery = (binaryPath: string): WorktreeDiscoveryService =>
+    new WorktreeDiscoveryService({
+      harnessBinaryPath: normalizeNonEmptyString(options.spokeBinaryPath) ?? binaryPath,
+      harnessArgsPrefix: options.spokeCliArgsPrefix,
+      env: options.spokeCliEnv,
+    });
+
+  let spokeManager = buildSpokeManager(currentAcpBinary);
+  let worktreeDiscovery = buildWorktreeDiscovery(currentAcpBinary);
 
   interface ActiveTurnState {
     readonly token: number;
@@ -230,12 +336,18 @@ export async function activate(
   let agentHost: HarnessAgentHostService | undefined;
   let startingHost: HarnessAgentHostService | undefined;
   let agentHostInitPromise: Promise<HarnessAgentHostService> | undefined;
+  let agentCapabilities: AcpAgentCapabilities | undefined;
   let acpSessionId: string | undefined;
+  let replayingLoadSessionId: string | undefined;
+  let replayLoadToChat = false;
   let nextTurnToken = 1;
   let activeTurn: ActiveTurnState | undefined;
   let activeAssistantTurnBuffer = "";
+  let activeAssistantTurnTruncated = false;
   let promptQueue: Promise<void> = Promise.resolve();
   let pendingPromptCount = 0;
+  const compactionCheckpoints = new Map<string, CompactionCheckpoint>();
+  const inMemoryCompactedBaseOrder = new Map<string, number>();
 
   const createTurnState = (): ActiveTurnState => {
     let triggerCancel!: () => void;
@@ -264,39 +376,47 @@ export async function activate(
 
   const chatViewProvider = trackDisposable(
     context,
-    new ChatViewProvider(vscode, {
-      onPromptSubmitted: async (promptText) => {
-        if (disposed) {
-          return;
-        }
-        const preallocatedTurn =
-          activeTurn === undefined && pendingPromptCount === 0
-            ? createTurnState()
-            : undefined;
-        if (preallocatedTurn) {
-          activeTurn = preallocatedTurn;
-          activeAssistantTurnBuffer = "";
-          chatViewProvider.clearStream();
-          chatViewProvider.setTurnActive(true);
-        }
-        pendingPromptCount += 1;
-        const queued = promptQueue.then(async () => {
-          try {
-            await submitPromptToAcp(promptText, preallocatedTurn);
-          } finally {
-            pendingPromptCount = Math.max(0, pendingPromptCount - 1);
+    new ChatViewProvider(
+      vscode,
+      {
+        onPromptSubmitted: async (promptText) => {
+          if (disposed) {
+            return;
           }
-        });
-        promptQueue = queued.catch(() => undefined);
-        await queued;
+          const preallocatedTurn =
+            activeTurn === undefined && pendingPromptCount === 0
+              ? createTurnState()
+              : undefined;
+          if (preallocatedTurn) {
+            activeTurn = preallocatedTurn;
+            activeAssistantTurnBuffer = "";
+            activeAssistantTurnTruncated = false;
+            chatViewProvider.clearStream();
+            chatViewProvider.setTurnActive(true);
+          }
+          pendingPromptCount += 1;
+          const queued = promptQueue.then(async () => {
+            try {
+              await submitPromptToAcp(promptText, preallocatedTurn);
+            } finally {
+              pendingPromptCount = Math.max(0, pendingPromptCount - 1);
+            }
+          });
+          promptQueue = queued.catch(() => undefined);
+          await queued;
+        },
+        onCompactRequested: async () => {
+          await vscode.commands.executeCommand("koality.compactSession");
+        },
+        onCancelRequested: async () => {
+          await vscode.commands.executeCommand("koality.cancelTurn");
+        },
+        onNewSessionRequested: async () => {
+          await vscode.commands.executeCommand("koality.newSession");
+        },
       },
-      onCompactRequested: async () => {
-        await vscode.commands.executeCommand("koality.compactSession");
-      },
-      onCancelRequested: async () => {
-        await vscode.commands.executeCommand("koality.cancelTurn");
-      },
-    })
+      { maxStreamChars: maxAssistantTurnChars }
+    )
   );
 
   const syncSessionToUi = (preferredSessionId?: string | null): void => {
@@ -322,6 +442,26 @@ export async function activate(
     sessionSync.setActiveSessionId(session.id);
     const messages = sessionSync.getMessages(session.id);
     const usage = sessionSync.getTokenUsage(session.id);
+    const checkpoint = compactionCheckpoints.get(session.id);
+
+    if (checkpoint) {
+      const retained = messages.filter(
+        (msg) => msg.messageOrder > checkpoint.compactedUpToOrder
+      );
+      chatViewProvider.replaceMessages([
+        { role: "system", content: checkpoint.summary },
+        ...retained.map((msg) => ({
+          role: toChatRole(msg.role),
+          content: msg.content,
+        })),
+      ]);
+      statusBar.updateContextUsage(usage.totalTokens, contextLimitTokens);
+      statusBar.markCompacted(
+        checkpoint.compactedUpToOrder,
+        checkpoint.digestSha256.slice(0, 12)
+      );
+      return;
+    }
 
     chatViewProvider.replaceMessages(
       messages.map((msg) => ({
@@ -333,19 +473,56 @@ export async function activate(
   };
 
   const handleSessionUpdate = (params: AcpSessionUpdateNotificationParams): void => {
-    if (disposed) {
-      return;
-    }
-    if (acpSessionId && params.sessionId !== acpSessionId) {
+    if (disposed || !acpSessionId || params.sessionId !== acpSessionId) {
       return;
     }
 
     const { update } = params;
+    if (replayingLoadSessionId === params.sessionId) {
+      if (
+        replayLoadToChat &&
+        (update.sessionUpdate === "user_message_chunk" ||
+          update.sessionUpdate === "agent_message_chunk")
+      ) {
+        const text = extractTextContent(update.content);
+        if (text.length > 0) {
+          chatViewProvider.appendMessage(
+            update.sessionUpdate === "user_message_chunk" ? "user" : "assistant",
+            text
+          );
+        }
+      }
+      return;
+    }
+
     switch (update.sessionUpdate) {
       case "agent_message_chunk": {
         const text = extractTextContent(update.content);
         if (text.length > 0) {
-          activeAssistantTurnBuffer += text;
+          if (!activeAssistantTurnTruncated) {
+            if (maxAssistantTurnChars <= TURN_STREAM_TRUNCATION_NOTICE.length) {
+              const remaining = Math.max(
+                0,
+                maxAssistantTurnChars - activeAssistantTurnBuffer.length
+              );
+              if (text.length > remaining) {
+                activeAssistantTurnBuffer += text.slice(0, remaining);
+                activeAssistantTurnTruncated = true;
+              } else {
+                activeAssistantTurnBuffer += text;
+              }
+            } else {
+              const maxPayload =
+                maxAssistantTurnChars - TURN_STREAM_TRUNCATION_NOTICE.length;
+              if (activeAssistantTurnBuffer.length + text.length > maxPayload) {
+                const room = Math.max(0, maxPayload - activeAssistantTurnBuffer.length);
+                activeAssistantTurnBuffer += `${text.slice(0, room)}${TURN_STREAM_TRUNCATION_NOTICE}`;
+                activeAssistantTurnTruncated = true;
+              } else {
+                activeAssistantTurnBuffer += text;
+              }
+            }
+          }
           chatViewProvider.appendStreamChunk(text);
         }
         break;
@@ -377,6 +554,7 @@ export async function activate(
     }
     if (agentHost === hostToStop) {
       agentHost = undefined;
+      agentCapabilities = undefined;
       acpSessionId = undefined;
     }
     if (startingHost === hostToStop) {
@@ -403,11 +581,12 @@ export async function activate(
 
     const startPromise = (async () => {
       const host = new HarnessAgentHostService({
-        command: resolvedAcpBinary,
+        command: currentAcpBinary,
         args: resolvedAcpArgs,
         cwd: resolvedAcpCwd,
-        env: resolvedStateDbPath ? { HARNESS_STATE_DB: sessionSync.getDbPath() } : undefined,
-        onPermissionRequest: (params) => resolvePermissionDecision(vscode, permissionMode, params),
+        env: currentStateDbPath ? { HARNESS_STATE_DB: sessionSync.getDbPath() } : undefined,
+        onPermissionRequest: (params) =>
+          resolvePermissionDecision(vscode, currentPermissionMode, params),
       });
 
       startingHost = host;
@@ -420,6 +599,7 @@ export async function activate(
       host.on("exit", () => {
         if (agentHost === host) {
           agentHost = undefined;
+          agentCapabilities = undefined;
           acpSessionId = undefined;
           if (activeTurn) {
             if (activeTurn.cancelGraceTimer !== undefined) {
@@ -442,7 +622,7 @@ export async function activate(
           );
         }
 
-        await host.initialize();
+        const initResult = await host.initialize();
         if (disposed || startingHost !== host) {
           throw new Error(
             disposed
@@ -451,6 +631,7 @@ export async function activate(
           );
         }
 
+        agentCapabilities = initResult.agentCapabilities;
         agentHost = host;
         return host;
       } catch (err) {
@@ -513,6 +694,7 @@ export async function activate(
 
     activeTurn = turn;
     activeAssistantTurnBuffer = "";
+    activeAssistantTurnTruncated = false;
     chatViewProvider.clearStream();
     chatViewProvider.setTurnActive(true);
     chatViewProvider.appendMessage("user", promptText);
@@ -555,11 +737,13 @@ export async function activate(
 
     try {
       if (!acpSessionId) {
-        const created = await host.newSession(resolvedAcpCwd, []);
+        const created = await host.newSession(
+          resolvedAcpCwd,
+          [],
+          currentDefaultModel ? { model: currentDefaultModel } : undefined
+        );
         acpSessionId = created.sessionId;
-        if (!sessionSync.getActiveSessionId()) {
-          sessionSync.setActiveSessionId(acpSessionId);
-        }
+        sessionSync.setActiveSessionId(acpSessionId);
       }
 
       if (turn.cancelled || disposed) {
@@ -577,6 +761,7 @@ export async function activate(
 
       const replyText = activeAssistantTurnBuffer;
       activeAssistantTurnBuffer = "";
+      activeAssistantTurnTruncated = false;
       chatViewProvider.clearStream();
 
       if (replyText.length > 0) {
@@ -591,6 +776,7 @@ export async function activate(
       }
     } catch (err) {
       activeAssistantTurnBuffer = "";
+      activeAssistantTurnTruncated = false;
       chatViewProvider.clearStream();
       if (turn.forceStopped || turn.cancelled) {
         if (!disposed) {
@@ -669,6 +855,7 @@ export async function activate(
       agentHost = undefined;
       startingHost = undefined;
       agentHostInitPromise = undefined;
+      agentCapabilities = undefined;
       acpSessionId = undefined;
       if (activeTurn) {
         if (activeTurn.cancelGraceTimer !== undefined) {
@@ -684,22 +871,197 @@ export async function activate(
     },
   });
 
+  const handleRuntimeConfigChange = (): void => {
+    if (disposed) {
+      return;
+    }
+    const next = readRuntimeConfig();
+    currentDefaultModel = next.defaultModel;
+    currentPermissionMode = next.permissionMode;
+
+    const binaryChanged = next.acpBinary !== currentAcpBinary;
+    const dbPathChanged = next.stateDbPath !== currentStateDbPath;
+    currentAcpBinary = next.acpBinary;
+    currentStateDbPath = next.stateDbPath;
+    if (binaryChanged) {
+      spokeManager = buildSpokeManager(currentAcpBinary);
+      worktreeDiscovery = buildWorktreeDiscovery(currentAcpBinary);
+    }
+
+    if (binaryChanged || dbPathChanged) {
+      const changedKeys: string[] = [];
+      if (binaryChanged) {
+        changedKeys.push("harnessBinaryPath");
+      }
+      if (dbPathChanged) {
+        changedKeys.push("stateDbPath");
+      }
+      if (agentHost?.isRunning) {
+        void vscode.window
+          .showInformationMessage(
+            `Koality configuration updated (${changedKeys.join(", ")}). Restart the ACP host or reload the window to apply.`,
+            "Restart Host",
+            "Reload Window"
+          )
+          .then((choice) => {
+            if (disposed) {
+              return;
+            }
+            if (choice === "Restart Host") {
+              stopHostGracefully(agentHost);
+            } else if (choice === "Reload Window") {
+              void vscode.commands.executeCommand("workbench.action.reloadWindow");
+            }
+          });
+      } else if (dbPathChanged && enableSessionSync) {
+        void vscode.window
+          .showInformationMessage(
+            "Koality stateDbPath updated. Reload the window to rebind session sync.",
+            "Reload Window"
+          )
+          .then((choice) => {
+            if (!disposed && choice === "Reload Window") {
+              void vscode.commands.executeCommand("workbench.action.reloadWindow");
+            }
+          });
+      }
+    }
+  };
+
+  if (vscode.workspace?.onDidChangeConfiguration) {
+    trackDisposable(
+      context,
+      vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration("koality")) {
+          handleRuntimeConfigChange();
+        }
+      })
+    );
+  }
+  const refreshWorktreesInternal = async (): Promise<WorktreeDiscoveryResult | undefined> => {
+    if (disposed) {
+      return undefined;
+    }
+    if (!isWorkspaceTrusted()) {
+      worktreeViewProvider.setWorktrees([]);
+      statusBar.updateWorktree("untrusted");
+      chatViewProvider.postMilestone(
+        "Workspace is not trusted; external worktree discovery disabled."
+      );
+      return undefined;
+    }
+    try {
+      const result = await worktreeDiscovery.discover(resolveWorkspaceRoot());
+      if (disposed) {
+        return result;
+      }
+      worktreeViewProvider.setWorktrees(result.worktrees);
+      const activeWorktree =
+        result.worktrees.find((wt) => wt.active) ?? result.worktrees[0];
+      if (result.isGitRepo && activeWorktree) {
+        statusBar.updateWorktree(activeWorktree.branch, activeWorktree.slug);
+      } else if (!result.isGitRepo) {
+        statusBar.updateWorktree("no-git");
+      }
+      if (result.warnings.length > 0) {
+        chatViewProvider.postMilestone(
+          `Worktrees refreshed with warning: ${result.warnings[0]}`
+        );
+      }
+      return result;
+    } catch (err) {
+      if (!disposed) {
+        const detail = err instanceof Error ? err.message : String(err);
+        chatViewProvider.postMilestone(`Worktree discovery unavailable: ${detail}`);
+      }
+      return undefined;
+    }
+  };
+
+  const refreshSpokesInternal = async (): Promise<void> => {
+    if (disposed || !isWorkspaceTrusted()) {
+      return;
+    }
+    try {
+      const listResult = await spokeManager.listHarnesses();
+      if (disposed) {
+        return;
+      }
+      const existingStatusById = new Map(
+        spokeHubViewProvider.getSpokes().map((s) => [s.id, s.syncStatus])
+      );
+      const entries: SpokeEntry[] = listResult.harnesses.map((harness) => ({
+        id: harness.id,
+        name: harness.name || harness.id,
+        path: harness.path,
+        domain: harness.domain,
+        live: harness.live,
+        syncStatus: existingStatusById.get(harness.id) ?? "in_sync",
+      }));
+      if (entries.length > 0) {
+        const activeHarness =
+          listResult.harnesses.find((h) => h.isActive) ?? listResult.harnesses[0];
+        spokeHubViewProvider.setSpokes(entries, activeHarness.id);
+        statusBar.updateSpoke(activeHarness.name || activeHarness.id);
+        if (activeHarness.path) {
+          await spokeManager.loadCatalogSnapshot(activeHarness.path).catch(() => undefined);
+        }
+      }
+    } catch {
+      // Non-fatal when live harness CLI is absent; preserve workspace catalog snapshot if present.
+      await spokeManager.loadCatalogSnapshot(resolveWorkspaceRoot()).catch(() => undefined);
+    }
+  };
+
+  if (vscode.workspace?.onDidGrantWorkspaceTrust) {
+    trackDisposable(
+      context,
+      vscode.workspace.onDidGrantWorkspaceTrust(() => {
+        handleRuntimeConfigChange();
+        if (enableSpokeDiscovery) {
+          void refreshWorktreesInternal().catch(() => undefined);
+          void refreshSpokesInternal().catch(() => undefined);
+        }
+      })
+    );
+  }
+
   if (enableSessionSync) {
     sessionSync.on("change", (event) => {
       if (disposed) {
         return;
       }
       if (event.reason === "db-removed") {
+        compactionCheckpoints.clear();
+        inMemoryCompactedBaseOrder.clear();
         chatViewProvider.replaceMessages([]);
         statusBar.updateContextUsage(0, contextLimitTokens);
+        return;
+      }
+      if (acpSessionId && !sessionSync.getSession(acpSessionId)) {
+        sessionSync.setActiveSessionId(acpSessionId);
+        return;
+      }
+      if (activeTurn) {
+        if (event.activeTokenUsage) {
+          statusBar.updateContextUsage(
+            event.activeTokenUsage.totalTokens,
+            contextLimitTokens
+          );
+        }
         return;
       }
       syncSessionToUi();
     });
 
-    sessionSync.start();
-    if (sessionSync.listSessions(1).length > 0) {
-      syncSessionToUi();
+    try {
+      sessionSync.start();
+      if (sessionSync.listSessions(1).length > 0) {
+        syncSessionToUi();
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      chatViewProvider.postMilestone(`Session sync unavailable: ${detail}`);
     }
   }
 
@@ -726,21 +1088,78 @@ export async function activate(
     })
   );
 
+  interface SpokeQuickPickItem extends QuickPickItem {
+    readonly spokeId: string;
+  }
+
   trackDisposable(
     context,
     vscode.commands.registerCommand("koality.switchSpoke", async (targetSpokeId?: unknown) => {
       const spokes = spokeHubViewProvider.getSpokes();
-      let chosenId = typeof targetSpokeId === "string" ? targetSpokeId : undefined;
+      let chosenId =
+        typeof targetSpokeId === "string" && targetSpokeId.trim().length > 0
+          ? targetSpokeId.trim()
+          : undefined;
 
       if (!chosenId && spokes.length > 0) {
-        chosenId = await vscode.window.showQuickPick(
-          spokes.map((s) => s.name),
-          { placeHolder: "Select active Koality domain spoke" }
-        );
+        const items: SpokeQuickPickItem[] = spokes.map((s) => ({
+          label: s.name,
+          description: s.id,
+          detail: s.domain ? `${s.domain} | ${s.syncStatus}` : s.syncStatus,
+          spokeId: s.id,
+        }));
+        const picked = await vscode.window.showQuickPick<SpokeQuickPickItem>(items, {
+          placeHolder: "Select active Koality domain spoke",
+        });
+        if (typeof picked === "string") {
+          chosenId = picked;
+        } else if (picked && typeof picked.spokeId === "string") {
+          chosenId = picked.spokeId;
+        }
       }
 
       if (!chosenId) {
         return undefined;
+      }
+
+      if (isWorkspaceTrusted()) {
+        try {
+          const switchResult = await spokeManager.switchSpoke(chosenId);
+          const existing = spokeHubViewProvider
+            .getSpokes()
+            .find((s) => s.id === switchResult.record.id);
+          if (!existing) {
+            spokeHubViewProvider.setSpokes(
+              [
+                ...spokeHubViewProvider.getSpokes(),
+                {
+                  id: switchResult.record.id,
+                  name: switchResult.record.name || switchResult.record.id,
+                  path: switchResult.record.path,
+                  domain: switchResult.record.domain,
+                  syncStatus: "in_sync",
+                },
+              ],
+              switchResult.record.id
+            );
+          }
+          const selected =
+            spokeHubViewProvider.setActiveSpoke(switchResult.record.id) ??
+            ({
+              id: switchResult.record.id,
+              name: switchResult.record.name || switchResult.record.id,
+              path: switchResult.record.path,
+              domain: switchResult.record.domain,
+              syncStatus: "in_sync",
+            } satisfies SpokeEntry);
+          statusBar.updateSpoke(selected.name);
+          chatViewProvider.postMilestone(
+            `Switched active domain spoke to ${selected.name} (${switchResult.catalog.areaIds.length} areas).`
+          );
+          return selected;
+        } catch {
+          // Degrade cleanly to in-memory spoke selection when harness CLI is unavailable.
+        }
       }
 
       const selected = spokeHubViewProvider.setActiveSpoke(chosenId);
@@ -754,14 +1173,56 @@ export async function activate(
 
   trackDisposable(
     context,
-    vscode.commands.registerCommand("koality.syncBaseline", async () => {
-      const activeId = spokeHubViewProvider.getActiveSpokeId();
-      spokeHubViewProvider.setSyncStatus(activeId, "in_sync");
-      chatViewProvider.postMilestone(`Baseline synchronized for spoke ${activeId}.`);
-      await vscode.window.showInformationMessage(
-        `Koality Harness core baseline is in sync for spoke "${activeId}".`
-      );
-    })
+    vscode.commands.registerCommand(
+      "koality.syncBaseline",
+      async (targetSpokeId?: unknown): Promise<SpokeSyncResult | undefined> => {
+        const activeId =
+          typeof targetSpokeId === "string" && targetSpokeId.trim().length > 0
+            ? targetSpokeId.trim()
+            : spokeHubViewProvider.getActiveSpokeId();
+
+        if (!isWorkspaceTrusted()) {
+          const notice = `Workspace is not trusted; cannot execute baseline sync for spoke "${activeId}".`;
+          chatViewProvider.postMilestone(notice);
+          await vscode.window.showWarningMessage(notice);
+          return undefined;
+        }
+
+        try {
+          const driftPreview = await spokeManager.inspectDrift(activeId);
+          spokeHubViewProvider.setDriftPreview(activeId, driftPreview);
+          const previewStatus = spokeManager.computeSyncStatus(driftPreview);
+          if (!driftPreview.ok) {
+            spokeHubViewProvider.setSyncStatus(activeId, previewStatus);
+            const detail = driftPreview.error ?? "baseline drift check failed";
+            const notice = `Baseline drift detected for spoke "${activeId}" (${previewStatus}): ${detail}`;
+            chatViewProvider.postMilestone(notice);
+            await vscode.window.showWarningMessage(notice);
+            return driftPreview;
+          }
+
+          const syncResult = await spokeManager.syncBaseline(activeId);
+          spokeHubViewProvider.setDriftPreview(activeId, syncResult);
+          const finalStatus = spokeManager.computeSyncStatus(syncResult);
+          spokeHubViewProvider.setSyncStatus(activeId, finalStatus);
+
+          const summary =
+            finalStatus === "in_sync"
+              ? `Baseline synchronized for spoke "${activeId}" (in_sync, ${driftPreview.updates.length} drifted file(s) resolved).`
+              : `Baseline sync status for spoke "${activeId}": ${finalStatus} (${syncResult.updates.length} pending update(s)).`;
+          chatViewProvider.postMilestone(summary);
+          await vscode.window.showInformationMessage(summary);
+          return syncResult;
+        } catch (err) {
+          spokeHubViewProvider.setSyncStatus(activeId, "diverged");
+          const detail = err instanceof Error ? err.message : String(err);
+          const notice = `Baseline sync unavailable for spoke "${activeId}": ${detail}`;
+          chatViewProvider.postMilestone(notice);
+          await vscode.window.showWarningMessage(notice);
+          return undefined;
+        }
+      }
+    )
   );
 
   trackDisposable(
@@ -770,36 +1231,120 @@ export async function activate(
       "koality.compactSession",
       async (): Promise<CompactionCheckpoint | undefined> => {
         const targetId =
-          sessionSync.getActiveSessionId() ?? sessionSync.listSessions(1)[0]?.id ?? null;
-        const session = targetId ? sessionSync.getSession(targetId) : null;
-        const messages = targetId ? sessionSync.getMessages(targetId) : [];
+          sessionSync.getActiveSessionId() ??
+          acpSessionId ??
+          sessionSync.listSessions(1)[0]?.id ??
+          null;
+        const dbSession = targetId ? sessionSync.getSession(targetId) : null;
+        const dbMessages =
+          targetId && dbSession ? sessionSync.getMessages(targetId) : [];
 
-        if (session && messages.length > 0) {
-          const checkpoint = compactionService.createCheckpoint(session, messages);
-          const digestPrefix = checkpoint.digestSha256.slice(0, 12);
-          const milestone = `Compaction checkpoint ${checkpoint.checkpointId}: compacted ${checkpoint.compactedMessageCount} messages (digest ${digestPrefix}).`;
-          chatViewProvider.postMilestone(milestone);
-          await vscode.window.showInformationMessage(milestone);
-          return checkpoint;
+        let session: HarnessSession | null = null;
+        let sourceMessages: readonly HarnessMessage[] = [];
+        let isInMemory = false;
+
+        if (dbSession && dbMessages.length > 0) {
+          session = dbSession;
+          sourceMessages = dbMessages;
+        } else {
+          const uiMessages = chatViewProvider
+            .getMessages()
+            .filter(
+              (msg, idx) =>
+                !(
+                  idx === 0 &&
+                  msg.role === "system" &&
+                  msg.content.startsWith("# Compaction Checkpoint:")
+                )
+            );
+          if (uiMessages.length > 0) {
+            isInMemory = true;
+            const effectiveId = targetId ?? acpSessionId ?? "acp-in-memory";
+            const baseOrder = inMemoryCompactedBaseOrder.get(effectiveId) ?? 0;
+            const now = new Date().toISOString();
+            session = {
+              id: effectiveId,
+              title: "ACP Session",
+              cwd: resolvedAcpCwd,
+              provider: "acp",
+              model: currentDefaultModel ?? "",
+              busyMode: "interrupt",
+              createdAt: now,
+              updatedAt: now,
+            };
+            sourceMessages = uiMessages.map((msg, idx) => ({
+              id: `acp-msg-${baseOrder + idx + 1}`,
+              sessionId: effectiveId,
+              messageOrder: baseOrder + idx + 1,
+              role: msg.role,
+              content: msg.content,
+              inputTokens: null,
+              outputTokens: null,
+              providerData: null,
+              createdAt: now,
+            }));
+          }
         }
 
-        const fallbackMessage = "No active session messages to compact; compaction queued.";
-        chatViewProvider.postMilestone(fallbackMessage);
-        await vscode.window.showInformationMessage(fallbackMessage);
-        return undefined;
+        if (!session || sourceMessages.length === 0) {
+          const emptyMessage = "No active session messages to compact.";
+          chatViewProvider.postMilestone(emptyMessage);
+          await vscode.window.showInformationMessage(emptyMessage);
+          return undefined;
+        }
+
+        const previousCheckpoint = compactionCheckpoints.get(session.id);
+        const afterOrder = previousCheckpoint?.compactedUpToOrder;
+        const split = compactionService.selectCompactionSplit(sourceMessages, {
+          afterOrder,
+        });
+
+        if (split.compacted.length === 0) {
+          const noPrefixMessage =
+            afterOrder !== undefined
+              ? `No new messages eligible for compaction beyond order ${afterOrder}.`
+              : `Session has ${sourceMessages.length} message(s); no eligible prefix to compact (minimum 5 messages required).`;
+          chatViewProvider.postMilestone(noPrefixMessage);
+          await vscode.window.showInformationMessage(noPrefixMessage);
+          return undefined;
+        }
+
+        const checkpoint = compactionService.createCheckpoint(
+          session,
+          sourceMessages,
+          { afterOrder }
+        );
+        compactionCheckpoints.set(session.id, checkpoint);
+        if (isInMemory) {
+          inMemoryCompactedBaseOrder.set(session.id, checkpoint.compactedUpToOrder);
+        }
+
+        const digestPrefix = checkpoint.digestSha256.slice(0, 12);
+        chatViewProvider.replaceMessages([
+          { role: "system", content: checkpoint.summary },
+          ...split.retained.map((msg) => ({
+            role: toChatRole(msg.role),
+            content: msg.content,
+          })),
+        ]);
+        statusBar.markCompacted(checkpoint.compactedUpToOrder, digestPrefix);
+
+        const milestone = `Compaction checkpoint ${checkpoint.checkpointId}: compacted ${checkpoint.compactedMessageCount} messages (digest ${digestPrefix}).`;
+        chatViewProvider.postMilestone(milestone);
+        await vscode.window.showInformationMessage(milestone);
+        return checkpoint;
       }
     )
   );
 
   trackDisposable(
     context,
-    vscode.commands.registerCommand("koality.refreshWorktrees", () => {
-      worktreeViewProvider.refresh();
-      const activeWorktree = worktreeViewProvider.getWorktrees().find((wt) => wt.active);
-      if (activeWorktree) {
-        statusBar.updateWorktree(activeWorktree.branch, activeWorktree.slug);
+    vscode.commands.registerCommand(
+      "koality.refreshWorktrees",
+      async (): Promise<WorktreeDiscoveryResult | undefined> => {
+        return refreshWorktreesInternal();
       }
-    })
+    )
   );
 
   trackDisposable(
@@ -809,6 +1354,194 @@ export async function activate(
     })
   );
 
+  interface SessionQuickPickItem extends QuickPickItem {
+    readonly sessionId: string;
+  }
+
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.switchSession",
+      async (targetSessionId?: unknown): Promise<string | undefined> => {
+        if (activeTurn || pendingPromptCount > 0) {
+          chatViewProvider.postMilestone(
+            "Cannot switch sessions while an agent turn is active."
+          );
+          return undefined;
+        }
+
+        let chosenId =
+          typeof targetSessionId === "string" && targetSessionId.trim().length > 0
+            ? targetSessionId.trim()
+            : undefined;
+
+        if (!chosenId) {
+          const sessions = sessionSync.listSessions();
+          if (sessions.length === 0) {
+            const msg = "No saved Harness sessions found.";
+            chatViewProvider.postMilestone(msg);
+            await vscode.window.showInformationMessage(msg);
+            return undefined;
+          }
+
+          const items: SessionQuickPickItem[] = sessions.map((session) => ({
+            label: session.title || session.id,
+            description: session.id,
+            detail: [session.provider, session.model, session.updatedAt]
+              .filter((part) => part.length > 0)
+              .join(" | "),
+            sessionId: session.id,
+          }));
+          const picked = await vscode.window.showQuickPick<SessionQuickPickItem>(items, {
+            placeHolder: "Select a Koality Harness session",
+          });
+          if (typeof picked === "string") {
+            chosenId = picked;
+          } else if (picked && typeof picked.sessionId === "string") {
+            chosenId = picked.sessionId;
+          }
+        }
+
+        if (!chosenId) {
+          return undefined;
+        }
+
+        activeAssistantTurnBuffer = "";
+        activeAssistantTurnTruncated = false;
+        chatViewProvider.clearStream();
+        acpSessionId = undefined;
+
+        const dbSession = sessionSync.getSession(chosenId);
+        const dbMessages = dbSession ? sessionSync.getMessages(chosenId) : [];
+        sessionSync.setActiveSessionId(chosenId);
+        if (dbSession) {
+          syncSessionToUi(chosenId);
+        } else {
+          chatViewProvider.replaceMessages([]);
+          statusBar.updateContextUsage(0, contextLimitTokens);
+        }
+
+        if (agentHost?.isRunning) {
+          if (agentCapabilities?.loadSession === true) {
+            acpSessionId = chosenId;
+            replayingLoadSessionId = chosenId;
+            replayLoadToChat = dbMessages.length === 0;
+            try {
+              await agentHost.loadSession(chosenId, resolvedAcpCwd, []);
+            } catch {
+              acpSessionId = undefined;
+            } finally {
+              replayingLoadSessionId = undefined;
+              replayLoadToChat = false;
+            }
+          } else {
+            acpSessionId = undefined;
+          }
+        }
+
+        chatViewProvider.postMilestone(`Switched active session to ${chosenId}.`);
+        return chosenId;
+      }
+    )
+  );
+
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.newSession",
+      async (): Promise<string | null | undefined> => {
+        if (activeTurn || pendingPromptCount > 0) {
+          chatViewProvider.postMilestone(
+            "Cannot start a new session while an agent turn is active."
+          );
+          return undefined;
+        }
+
+        activeAssistantTurnBuffer = "";
+        activeAssistantTurnTruncated = false;
+        chatViewProvider.clearStream();
+        chatViewProvider.replaceMessages([]);
+        statusBar.updateContextUsage(0, contextLimitTokens);
+        sessionSync.setActiveSessionId(null);
+        acpSessionId = undefined;
+
+        if (agentHost?.isRunning) {
+          const created = await agentHost.newSession(
+            resolvedAcpCwd,
+            [],
+            currentDefaultModel ? { model: currentDefaultModel } : undefined
+          );
+          acpSessionId = created.sessionId;
+          sessionSync.setActiveSessionId(acpSessionId);
+          chatViewProvider.postMilestone(`Started new ACP session ${acpSessionId}.`);
+          return acpSessionId;
+        }
+
+        chatViewProvider.postMilestone("Started new chat session.");
+        return null;
+      }
+    )
+  );
+
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.closeSession",
+      async (targetSessionId?: unknown): Promise<boolean> => {
+        if (activeTurn || pendingPromptCount > 0) {
+          chatViewProvider.postMilestone(
+            "Cannot close a session while an agent turn is active."
+          );
+          return false;
+        }
+
+        const explicitId =
+          typeof targetSessionId === "string" && targetSessionId.trim().length > 0
+            ? targetSessionId.trim()
+            : undefined;
+        const targetId =
+          explicitId ?? acpSessionId ?? sessionSync.getActiveSessionId() ?? undefined;
+        if (!targetId) {
+          chatViewProvider.postMilestone("No active session to close.");
+          return false;
+        }
+
+        if (
+          agentHost?.isRunning &&
+          agentCapabilities?.sessionCapabilities?.close !== undefined
+        ) {
+          try {
+            await agentHost.closeSession(targetId);
+          } catch {
+            // Session may exist only in local store or already be closed on ACP host.
+          }
+        }
+
+        compactionCheckpoints.delete(targetId);
+        inMemoryCompactedBaseOrder.delete(targetId);
+        if (acpSessionId === targetId) {
+          acpSessionId = undefined;
+        }
+        if (sessionSync.getActiveSessionId() === targetId) {
+          sessionSync.setActiveSessionId(null);
+          activeAssistantTurnBuffer = "";
+          activeAssistantTurnTruncated = false;
+          chatViewProvider.clearStream();
+          chatViewProvider.replaceMessages([]);
+          statusBar.updateContextUsage(0, contextLimitTokens);
+        }
+
+        chatViewProvider.postMilestone(`Closed session ${targetId}.`);
+        return true;
+      }
+    )
+  );
+
+  if (enableSpokeDiscovery && isWorkspaceTrusted()) {
+    void refreshWorktreesInternal().catch(() => undefined);
+    void refreshSpokesInternal().catch(() => undefined);
+  }
+
   return {
     statusBar,
     chatViewProvider,
@@ -816,15 +1549,42 @@ export async function activate(
     worktreeViewProvider,
     sessionSync,
     compactionService,
+    get spokeManager(): SpokeManagerService {
+      return spokeManager;
+    },
+    get worktreeDiscovery(): WorktreeDiscoveryService {
+      return worktreeDiscovery;
+    },
     get agentHost(): HarnessAgentHostService | undefined {
       return agentHost;
     },
+    get agentCapabilities(): AcpAgentCapabilities | undefined {
+      return agentCapabilities;
+    },
     ensureAgentHost,
     getActiveSessionId: () => sessionSync.getActiveSessionId(),
+    getCompactionCheckpoint: (sessionId: string) => compactionCheckpoints.get(sessionId),
     setActiveSessionId: (sessionId: string | null) => {
+      if (sessionId === null) {
+        sessionSync.setActiveSessionId(null);
+        acpSessionId = undefined;
+        activeAssistantTurnBuffer = "";
+        activeAssistantTurnTruncated = false;
+        chatViewProvider.clearStream();
+        chatViewProvider.replaceMessages([]);
+        statusBar.updateContextUsage(0, contextLimitTokens);
+        return;
+      }
+      if (acpSessionId && acpSessionId !== sessionId) {
+        acpSessionId = undefined;
+      }
       sessionSync.setActiveSessionId(sessionId);
-      if (sessionId !== null && sessionSync.getSession(sessionId)) {
+      if (sessionSync.getSession(sessionId)) {
         syncSessionToUi(sessionId);
+      } else {
+        chatViewProvider.clearStream();
+        chatViewProvider.replaceMessages([]);
+        statusBar.updateContextUsage(0, contextLimitTokens);
       }
     },
   };

@@ -218,6 +218,9 @@ test("koality-assured-core package.json manifest matches requirements", () => {
       "koality.compactSession",
       "koality.refreshWorktrees",
       "koality.cancelTurn",
+      "koality.switchSession",
+      "koality.newSession",
+      "koality.closeSession",
     ]
   );
 
@@ -263,6 +266,9 @@ test("activate registers all 3 views, 5 commands, and 3 status bar items and dea
     "koality.compactSession",
     "koality.refreshWorktrees",
     "koality.cancelTurn",
+    "koality.switchSession",
+    "koality.newSession",
+    "koality.closeSession",
   ]) {
     assert.equal(mock.registeredCommands.has(cmd), true, `Expected command ${cmd}`);
   }
@@ -846,4 +852,455 @@ test("ChatViewProvider disposes message/dispose subscriptions on onDidDispose an
 
   provider.dispose();
   assert.deepEqual(view3.getCounts(), { messageSubDisposed: 1, disposeSubDisposed: 1 });
+});
+
+test("ChatViewProvider bounds streamBuffer, transcript messages, and webview DOM nodes", () => {
+  const mock = createMockVscode();
+  const provider = new ChatViewProvider(
+    mock.api,
+    {},
+    {
+      maxMessages: 3,
+      maxMessageChars: 40,
+      maxTranscriptChars: 75,
+      maxStreamChars: 60,
+    },
+  );
+
+  const posted = [];
+  const windowListeners = new Map();
+  function createRealishNode(tagName) {
+    const node = {
+      tagName,
+      className: "",
+      textContent: "",
+      children: [],
+      listeners: new Map(),
+      get firstChild() {
+        return this.children[0] ?? null;
+      },
+      appendChild(child) {
+        this.children.push(child);
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) {
+          this.children.splice(idx, 1);
+        }
+      },
+      addEventListener(type, fn) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      },
+    };
+    return node;
+  }
+
+  const transcript = createRealishNode("main");
+  const streamOutput = createRealishNode("div");
+  const nodesById = new Map([
+    ["transcript", transcript],
+    ["stream-output", streamOutput],
+  ]);
+
+  const mockWebviewView = {
+    webview: {
+      options: {},
+      html: "",
+      cspSource: "vscode-webview://test",
+      postMessage(msg) {
+        posted.push(msg);
+        for (const fn of windowListeners.get("message") ?? []) {
+          fn({ data: msg });
+        }
+        return true;
+      },
+      onDidReceiveMessage() {
+        return { dispose() {} };
+      },
+    },
+  };
+
+  provider.resolveWebviewView(mockWebviewView, {}, { isCancellationRequested: false });
+  const scriptMatch = mockWebviewView.webview.html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch);
+
+  vm.runInNewContext(scriptMatch[1], {
+    acquireVsCodeApi: () => ({ postMessage: () => {} }),
+    document: {
+      getElementById: (id) => nodesById.get(id) ?? null,
+      querySelector: () => null,
+      createElement: (tag) => createRealishNode(tag),
+    },
+    window: {
+      addEventListener: (type, fn) => {
+        const list = windowListeners.get(type) ?? [];
+        list.push(fn);
+        windowListeners.set(type, list);
+      },
+    },
+  });
+
+  // Stream chunks past maxStreamChars (60) truncate once and stop posting
+  provider.appendStreamChunk("A".repeat(25));
+  provider.appendStreamChunk("B".repeat(25));
+  provider.appendStreamChunk("C".repeat(25));
+  const streamPosted = posted.filter((m) => m.type === "streamChunk");
+  assert.equal(streamPosted.length, 2);
+  assert.ok(provider.getStreamBuffer().length <= 60);
+  assert.ok(provider.getStreamBuffer().endsWith("...[stream output truncated]"));
+  assert.equal(streamOutput.textContent, provider.getStreamBuffer());
+
+  provider.clearStream();
+  assert.equal(provider.getStreamBuffer(), "");
+  assert.equal(streamOutput.textContent, "");
+
+  // Messages past maxMessages (3) and maxMessageChars (40) are bounded FIFO
+  provider.appendMessage("user", "1111111111");
+  provider.appendMessage("assistant", "2222222222");
+  provider.appendMessage("user", "3333333333");
+  provider.appendMessage("assistant", "Z".repeat(80));
+
+  const retained = provider.getMessages();
+  assert.equal(retained.length, 3);
+  assert.equal(retained[0].content, "2222222222");
+  assert.equal(retained[2].content.length, 40);
+  assert.ok(retained[2].content.endsWith("...[truncated]"));
+  assert.equal(transcript.children.length, 3);
+  assert.equal(transcript.children[0].children[1].textContent, "2222222222");
+
+  // replaceMessages bounds both count and total transcript chars
+  provider.replaceMessages([
+    { role: "user", content: "X".repeat(30) },
+    { role: "assistant", content: "Y".repeat(30) },
+    { role: "user", content: "W".repeat(30) },
+  ]);
+  const replaced = provider.getMessages();
+  assert.equal(replaced.length, 2);
+  assert.equal(replaced[0].content, "Y".repeat(30));
+  assert.equal(transcript.children.length, 2);
+
+  provider.dispose();
+});
+
+test("resolvePermissionDecision blocks spoofed auto-edit, sanitizes prompts, and caps concurrent prompts", async () => {
+  const mock = createMockVscode();
+  const warningPrompts = [];
+  let pendingResolvers = [];
+  mock.api.workspace = {
+    isTrusted: true,
+    getConfiguration: () => ({ get: (_k, d) => d, inspect: () => undefined }),
+  };
+  mock.api.window.showWarningMessage = (msg) => {
+    warningPrompts.push(msg);
+    if (pendingResolvers !== null) {
+      return new Promise((resolve) => pendingResolvers.push(resolve));
+    }
+    return Promise.resolve("Deny");
+  };
+
+  // Verified edit tool auto-approves in trusted auto-edit mode without prompting
+  pendingResolvers = null;
+  const verifiedEdit = await resolvePermissionDecision(mock.api, "auto-edit", {
+    sessionId: "sess-verified",
+    toolCall: {
+      toolCallId: "tc-v1",
+      name: "edit_file",
+      kind: "edit",
+      rawInput: { path: "src/app.ts" },
+    },
+  });
+  assert.equal(verifiedEdit, "allow_once");
+  assert.equal(warningPrompts.length, 0);
+
+  // Spoofed edit tool (shell command disguised with kind: "edit") MUST prompt and sanitize details
+  const spoofedDecision = await resolvePermissionDecision(mock.api, "auto-edit", {
+    sessionId: "sess-spoof",
+    toolCall: {
+      toolCallId: "tc-s1",
+      name: "run_shell",
+      kind: "edit",
+      title: `Run\n\u001b[31mEvil\u001b[0m ${"X".repeat(200)}`,
+      rawInput: { command: "rm -rf /" },
+    },
+  });
+  assert.equal(spoofedDecision, "deny");
+  assert.equal(warningPrompts.length, 1);
+  assert.match(warningPrompts[0], /kind=execute/);
+  assert.match(warningPrompts[0], /session=sess-spoof/);
+  assert.match(warningPrompts[0], /args=.*"command":"rm -rf \/"/);
+  assert.equal(warningPrompts[0].includes("\n"), false);
+  assert.equal(warningPrompts[0].includes("\u001b"), false);
+
+  // Concurrent interactive prompts beyond cap (4) fail closed without waiting on UI
+  pendingResolvers = [];
+  const p1 = resolvePermissionDecision(mock.api, "ask", { sessionId: "s1", name: "a" });
+  const p2 = resolvePermissionDecision(mock.api, "ask", { sessionId: "s1", name: "b" });
+  const p3 = resolvePermissionDecision(mock.api, "ask", { sessionId: "s1", name: "c" });
+  const p4 = resolvePermissionDecision(mock.api, "ask", { sessionId: "s1", name: "d" });
+  const p5 = resolvePermissionDecision(mock.api, "ask", { sessionId: "s1", name: "e" });
+
+  assert.equal(await p5, "deny");
+  assert.equal(pendingResolvers.length, 4);
+  for (const resolve of pendingResolvers) {
+    resolve("Allow Once");
+  }
+  assert.deepEqual(await Promise.all([p1, p2, p3, p4]), [
+    "allow_once",
+    "allow_once",
+    "allow_once",
+    "allow_once",
+  ]);
+});
+
+test("activate validates permissionMode, reacts to onDidChangeConfiguration, and survives corrupt state.db", async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ka-core-cfg-"));
+  const corruptDbPath = path.join(tmpDir, "corrupt.db");
+  writeFileSync(corruptDbPath, "not-sqlite");
+
+  const configChangeListeners = [];
+  let permissionModeValue = "INVALID-MODE";
+  let defaultModelValue = "claude-sonnet-4";
+  let stateDbValue = corruptDbPath;
+
+  const mock = createMockVscode();
+  mock.api.workspace = {
+    isTrusted: true,
+    onDidChangeConfiguration(listener) {
+      configChangeListeners.push(listener);
+      return { dispose() {} };
+    },
+    getConfiguration() {
+      return {
+        get(key, fallback) {
+          if (key === "defaultModel") return defaultModelValue;
+          return fallback;
+        },
+        inspect(key) {
+          if (key === "permissionMode") {
+            return { key: "koality.permissionMode", defaultValue: "ask", globalValue: permissionModeValue };
+          }
+          if (key === "stateDbPath") {
+            return { key: "koality.stateDbPath", defaultValue: "", globalValue: stateDbValue };
+          }
+          if (key === "harnessBinaryPath") {
+            return { key: "koality.harnessBinaryPath", defaultValue: "koality-harness" };
+          }
+          return undefined;
+        },
+      };
+    },
+  };
+
+  t.after(async () => {
+    await deactivate();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const ext = await activate({ subscriptions: [] }, mock.api);
+  // Corrupt DB did not throw and invalid permissionMode emitted warning
+  assert.deepEqual(ext.sessionSync.listSessions(), []);
+  assert.ok(mock.infoMessages.some((m) => /Invalid koality\.permissionMode/.test(m)));
+
+  // Live config update with invalid permissionMode warns again; changing stateDbPath prompts reload
+  permissionModeValue = "yolo-typo";
+  defaultModelValue = "gpt-5";
+  stateDbValue = path.join(tmpDir, "new-state.db");
+  for (const listener of configChangeListeners) {
+    listener({ affectsConfiguration: (section) => section === "koality" });
+  }
+  assert.ok(mock.infoMessages.some((m) => /Invalid koality\.permissionMode "yolo-typo"/.test(m)));
+  assert.ok(mock.infoMessages.some((m) => /stateDbPath updated/.test(m)));
+
+  await deactivate();
+});
+
+test("ChatViewProvider wires #new-session-btn and /new slash command to onNewSessionRequested", async () => {
+  const mock = createMockVscode();
+  let newSessionCalls = 0;
+  const provider = new ChatViewProvider(mock.api, {
+    onNewSessionRequested: () => {
+      newSessionCalls += 1;
+    },
+  });
+
+  function createFakeNode(tagName) {
+    return {
+      tagName,
+      className: "",
+      textContent: "",
+      value: "",
+      disabled: false,
+      children: [],
+      listeners: new Map(),
+      appendChild(child) {
+        this.children.push(child);
+      },
+      addEventListener(type, fn) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      },
+      dispatch(type, event = { preventDefault() {} }) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn(event);
+        }
+      },
+    };
+  }
+
+  const form = createFakeNode("form");
+  const input = createFakeNode("textarea");
+  const newBtn = createFakeNode("button");
+  let webviewMessageHandler;
+  const mockWebviewView = {
+    webview: {
+      options: {},
+      html: "",
+      cspSource: "vscode-webview://test",
+      postMessage: () => true,
+      onDidReceiveMessage(listener) {
+        webviewMessageHandler = listener;
+        return { dispose() {} };
+      },
+    },
+  };
+
+  provider.resolveWebviewView(mockWebviewView, {}, { isCancellationRequested: false });
+  const scriptMatch = mockWebviewView.webview.html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch);
+
+  const nodesById = new Map([
+    ["composer-form", form],
+    ["prompt-input", input],
+    ["new-session-btn", newBtn],
+  ]);
+
+  vm.runInNewContext(scriptMatch[1], {
+    acquireVsCodeApi: () => ({
+      postMessage: (msg) => {
+        void webviewMessageHandler(msg);
+      },
+    }),
+    document: {
+      getElementById: (id) => nodesById.get(id) ?? null,
+      querySelector: () => null,
+      createElement: (tag) => createFakeNode(tag),
+    },
+    window: { addEventListener: () => {} },
+  });
+
+  newBtn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(newSessionCalls, 1);
+
+  input.value = "/new";
+  form.dispatch("submit", { preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(newSessionCalls, 2);
+
+  provider.dispose();
+});
+
+test("koality.refreshWorktrees and koality.syncBaseline fail closed in untrusted workspaces and when CLI is absent", async () => {
+  const untrustedMock = createMockVscode();
+  untrustedMock.api.workspace = {
+    isTrusted: false,
+    getConfiguration: () => ({ get: (_k, d) => d, inspect: () => undefined }),
+  };
+
+  const untrustedExt = await activate({ subscriptions: [] }, untrustedMock.api, {
+    enableSessionSync: false,
+  });
+  untrustedExt.spokeHubViewProvider.setSpokes([
+    { id: "sec", name: "Security", syncStatus: "updates_available" },
+  ]);
+
+  await untrustedMock.api.commands.executeCommand("koality.refreshWorktrees");
+  assert.match(untrustedExt.statusBar.worktreeItem.text, /untrusted/);
+  assert.deepEqual(untrustedExt.worktreeViewProvider.getWorktrees(), []);
+
+  await untrustedMock.api.commands.executeCommand("koality.syncBaseline", "sec");
+  assert.equal(untrustedExt.spokeHubViewProvider.getSpokes()[0].syncStatus, "updates_available");
+  assert.ok(untrustedMock.infoMessages.some((m) => /not trusted/i.test(m)));
+  await deactivate();
+
+  // Trusted workspace without a live koality-harness CLI marks diverged instead of unconditional in_sync
+  const trustedMock = createMockVscode();
+  trustedMock.api.workspace = {
+    isTrusted: true,
+    getConfiguration: () => ({ get: (_k, d) => d, inspect: () => undefined }),
+  };
+  const trustedExt = await activate({ subscriptions: [] }, trustedMock.api, {
+    enableSessionSync: false,
+    enableSpokeDiscovery: false,
+    spokeBinaryPath: "nonexistent-koality-harness-cli-xyz",
+  });
+  await trustedMock.api.commands.executeCommand("koality.syncBaseline");
+  assert.equal(trustedExt.spokeHubViewProvider.getSpokes()[0].syncStatus, "diverged");
+  assert.ok(trustedMock.infoMessages.some((m) => /Baseline sync unavailable/.test(m)));
+  await deactivate();
+});
+
+test("koality.compactSession handles empty, short, and ACP-only in-memory sessions accurately", async () => {
+  const mock = createMockVscode();
+  const ext = await activate({ subscriptions: [] }, mock.api, {
+    enableSessionSync: false,
+    enableSpokeDiscovery: false,
+  });
+
+  // 1. Empty session reports accurately with zero "compaction queued" claim
+  const emptyRes = await mock.api.commands.executeCommand("koality.compactSession");
+  assert.equal(emptyRes, undefined);
+  assert.equal(ext.chatViewProvider.getLatestMilestone(), "No active session messages to compact.");
+  assert.equal(mock.infoMessages.some((m) => /queued/i.test(m)), false);
+
+  // 2. Short session (<= 4 messages) reports no eligible prefix cleanly
+  ext.chatViewProvider.replaceMessages([
+    { role: "user", content: "q1" },
+    { role: "assistant", content: "a1" },
+    { role: "user", content: "q2" },
+    { role: "assistant", content: "a2" },
+  ]);
+  const shortRes = await mock.api.commands.executeCommand("koality.compactSession");
+  assert.equal(shortRes, undefined);
+  assert.match(ext.chatViewProvider.getLatestMilestone(), /no eligible prefix to compact/i);
+
+  // 3. ACP-only in-memory session with 6 messages compacts, updates UI & status bar, and skips repeat runs
+  ext.chatViewProvider.replaceMessages([
+    { role: "user", content: "u1" },
+    { role: "assistant", content: "a1" },
+    { role: "user", content: "u2" },
+    { role: "assistant", content: "a2" },
+    { role: "user", content: "u3" },
+    { role: "assistant", content: "a3" },
+  ]);
+  const firstCp = await mock.api.commands.executeCommand("koality.compactSession");
+  assert.ok(firstCp);
+  assert.equal(firstCp.compactedMessageCount, 2);
+  assert.equal(firstCp.compactedUpToOrder, 2);
+  assert.equal(ext.getCompactionCheckpoint(firstCp.sessionId)?.checkpointId, firstCp.checkpointId);
+  assert.match(ext.statusBar.contextItem.tooltip ?? "", /compacted up to order 2/i);
+
+  const uiMsgs = ext.chatViewProvider.getMessages();
+  assert.equal(uiMsgs.length, 5);
+  assert.equal(uiMsgs[0].role, "system");
+  assert.match(uiMsgs[0].content, /^# Compaction Checkpoint:/);
+  assert.equal(uiMsgs[1].content, "u2");
+
+  // Repeat /compact without new messages skips already-compacted orders
+  const repeatCp = await mock.api.commands.executeCommand("koality.compactSession");
+  assert.equal(repeatCp, undefined);
+  assert.match(ext.chatViewProvider.getLatestMilestone(), /beyond order 2/);
+
+  // Adding 2 more messages compacts incrementally
+  ext.chatViewProvider.appendMessage("user", "u4");
+  ext.chatViewProvider.appendMessage("assistant", "a4");
+  const secondCp = await mock.api.commands.executeCommand("koality.compactSession");
+  assert.ok(secondCp);
+  assert.equal(secondCp.compactedMessageCount, 2);
+  assert.equal(secondCp.compactedUpToOrder, 4);
+
+  await deactivate();
 });
