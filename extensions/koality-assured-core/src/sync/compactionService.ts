@@ -102,17 +102,55 @@ function extractRawCitations(text: string): string[] {
 }
 
 function formatPreservedContent(content: string, maxExcerptChars: number): string {
-  if (content.length <= maxExcerptChars) {
+  const limit = Math.max(0, Math.floor(maxExcerptChars));
+  if (content.length <= limit) {
     return content;
   }
-  const head = content.slice(0, maxExcerptChars);
-  const tailCitations = extractRawCitations(content.slice(maxExcerptChars)).filter(
-    (citation) => !head.includes(citation)
-  );
-  if (tailCitations.length === 0) {
-    return `${head}...`;
+  if (limit <= 3) {
+    return content.slice(0, limit);
   }
-  return `${head}... [preserved citations: ${tailCitations.join(" ")}]`;
+
+  const headBudget = limit - 3;
+  const initialHead = content.slice(0, headBudget);
+  const allCitations = extractRawCitations(content);
+  const missingCitations = allCitations.filter(
+    (citation) => !initialHead.includes(citation)
+  );
+  if (missingCitations.length === 0) {
+    return `${initialHead}...`;
+  }
+
+  const suffixPrefix = "... [preserved citations: ";
+  const suffixClose = "]";
+  const minHeadChars = limit >= 200 ? Math.floor(limit / 3) : 0;
+  const maxCitationPayloadChars =
+    limit - minHeadChars - suffixPrefix.length - suffixClose.length;
+
+  if (maxCitationPayloadChars <= 0) {
+    return `${initialHead}...`;
+  }
+
+  const kept: string[] = [];
+  let payloadLength = 0;
+  for (const citation of missingCitations) {
+    const nextLength =
+      payloadLength === 0
+        ? citation.length
+        : payloadLength + 1 + citation.length;
+    if (nextLength > maxCitationPayloadChars) {
+      continue;
+    }
+    kept.push(citation);
+    payloadLength = nextLength;
+  }
+
+  if (kept.length === 0) {
+    return `${initialHead}...`;
+  }
+
+  const suffix = `${suffixPrefix}${kept.join(" ")}${suffixClose}`;
+  const headLimit = Math.max(0, limit - suffix.length);
+  return `${content.slice(0, headLimit)}${suffix}`;
 }
 
 function formatRoleCounts(messages: readonly HarnessMessage[]): string[] {

@@ -991,7 +991,20 @@ export async function activate(
         changedKeys.push("stateDbPath");
       }
       const activeOrStartingHost = agentHost?.isRunning ? agentHost : startingHost;
-      if (activeOrStartingHost) {
+      if (dbPathChanged && enableSessionSync) {
+        void vscode.window
+          .showInformationMessage(
+            binaryChanged
+              ? `Koality stateDbPath updated (${changedKeys.join(", ")}). Reload the window to rebind session sync and apply configuration changes.`
+              : "Koality stateDbPath updated. Reload the window to rebind session sync.",
+            "Reload Window"
+          )
+          .then((choice) => {
+            if (!disposed && choice === "Reload Window") {
+              void vscode.commands.executeCommand("workbench.action.reloadWindow");
+            }
+          });
+      } else if (activeOrStartingHost) {
         void vscode.window
           .showInformationMessage(
             `Koality configuration updated (${changedKeys.join(", ")}). Restart the ACP host or reload the window to apply.`,
@@ -1005,17 +1018,6 @@ export async function activate(
             if (choice === "Restart Host") {
               stopHostGracefully(agentHost ?? startingHost ?? activeOrStartingHost);
             } else if (choice === "Reload Window") {
-              void vscode.commands.executeCommand("workbench.action.reloadWindow");
-            }
-          });
-      } else if (dbPathChanged && enableSessionSync) {
-        void vscode.window
-          .showInformationMessage(
-            "Koality stateDbPath updated. Reload the window to rebind session sync.",
-            "Reload Window"
-          )
-          .then((choice) => {
-            if (!disposed && choice === "Reload Window") {
               void vscode.commands.executeCommand("workbench.action.reloadWindow");
             }
           });

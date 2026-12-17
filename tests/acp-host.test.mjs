@@ -1519,3 +1519,232 @@ test("Nadia-02/Nadia-03/Nadia-05: HarnessAgentHostService tolerates malformed op
     false,
   );
 });
+
+test("Nadia-07/Nadia-08/Nadia-09: classifyPermissionToolCall closes path, nested JSON, and summary priority bypasses", () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "ka-nadia0709-"));
+  const workspaceDir = path.join(tempDir, "ws");
+  const outsideDir = path.join(tempDir, "outside");
+  mkdirSync(path.join(workspaceDir, "src"), { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  try {
+    // Nadia-07: trailing dots/spaces, ADS colons, and Windows reserved device names fail closed
+    for (const badPath of [
+      ".vscode./settings.json",
+      ".vscode /settings.json",
+      ".vscode ",
+      ".git./hooks/pre-commit",
+      ".harness /state.db",
+      "src/file.txt.",
+      "src/file.txt ",
+      "file.txt:stream",
+      "src/file.txt:Zone.Identifier",
+      path.join(workspaceDir, "src", "file.txt:stream"),
+      "C:relative.txt",
+      "con",
+      "src/CON.txt",
+      "src/prn.log",
+      "src/aux/a.ts",
+      "nul.tar.gz",
+      "com1.ts",
+      "src/LPT9.md",
+    ]) {
+      const res = classifyPermissionToolCall(
+        {
+          sessionId: "s1",
+          toolCall: {
+            toolCallId: "tc-n07",
+            name: "edit_file",
+            kind: "edit",
+            rawInput: { path: badPath },
+          },
+        },
+        { trustedRoots: [workspaceDir], acpCwd: workspaceDir },
+      );
+      assert.equal(res.hostVerifiedEdit, false, `Expected false for badPath=${badPath}`);
+    }
+
+    // Legitimate paths with similar prefixes or single-dot segments remain allowed
+    for (const okPath of ["./src/console.ts", "src/null.ts", "src/com10.ts"]) {
+      const res = classifyPermissionToolCall(
+        {
+          sessionId: "s1",
+          toolCall: {
+            toolCallId: "tc-n07-ok",
+            name: "edit_file",
+            kind: "edit",
+            rawInput: { path: okPath },
+          },
+        },
+        { trustedRoots: [workspaceDir], acpCwd: workspaceDir },
+      );
+      assert.equal(res.hostVerifiedEdit, true, `Expected true for okPath=${okPath}`);
+    }
+
+    // Nadia-08: expanded PATH_LIKE_KEY_PATTERN keys and nested JSON-stringified paths
+    for (const badNestedInput of [
+      { output_path: path.join(outsideDir, "exfil.txt") },
+      { target_dir: "../outside" },
+      { rename_to: ".git/hooks/post-checkout" },
+      { link_target: path.join(outsideDir, "secret.txt") },
+      { symlink_target: ".vscode/tasks.json" },
+      { location: { path: "../outside/loc.txt" } },
+      { to: "../outside/moved.txt" },
+      { from: ".harness/state.db" },
+      { path: "src/a.ts", payload: JSON.stringify({ output_path: path.join(outsideDir, "nested.txt") }) },
+      { path: "src/a.ts", payload: JSON.stringify({ nested: { target_dir: ".vscode/settings.json" } }) },
+      { path: "src/a.ts", items: [JSON.stringify({ rename_to: "../outside/item.ts" })] },
+      { path: "src/a.ts", payload: JSON.stringify(["/etc/passwd"]) },
+      { path: "src/a.ts", payload: JSON.stringify("../outside/string.txt") },
+      { path: "src/a.ts", payload: '{"a":{"b":{"c":{"output_path":"src/too-deep.ts"}}}}' },
+    ]) {
+      const res = classifyPermissionToolCall(
+        {
+          sessionId: "s1",
+          toolCall: {
+            toolCallId: "tc-n08",
+            name: "edit_file",
+            kind: "edit",
+            rawInput: badNestedInput,
+          },
+        },
+        { trustedRoots: [workspaceDir], acpCwd: workspaceDir },
+      );
+      assert.equal(
+        res.hostVerifiedEdit,
+        false,
+        `Expected false for rawInput=${JSON.stringify(badNestedInput)}`,
+      );
+    }
+
+    // Safe expanded path keys and safe nested JSON plain objects inside workspace pass
+    for (const okNestedInput of [
+      { output_path: "src/out.ts" },
+      { target_dir: "src", rename_to: "src/renamed.ts" },
+      { path: "src/a.ts", payload: JSON.stringify({ output_path: "src/safe-nested.ts" }) },
+    ]) {
+      const res = classifyPermissionToolCall(
+        {
+          sessionId: "s1",
+          toolCall: {
+            toolCallId: "tc-n08-ok",
+            name: "edit_file",
+            kind: "edit",
+            rawInput: okNestedInput,
+          },
+        },
+        { trustedRoots: [workspaceDir], acpCwd: workspaceDir },
+      );
+      assert.equal(
+        res.hostVerifiedEdit,
+        true,
+        `Expected true for rawInput=${JSON.stringify(okNestedInput)}`,
+      );
+    }
+
+    // Nadia-09: integer keys, snake_case priority keys, and __proto__ preservation
+    const intKeySummary = classifyPermissionToolCall({
+      sessionId: "s1",
+      toolCall: {
+        toolCallId: "tc-n09-int",
+        name: "run_shell",
+        kind: "execute",
+        rawInput: {
+          0: "A".repeat(400),
+          command: "whoami",
+        },
+      },
+    });
+    assert.ok(intKeySummary.rawInputSummary.startsWith('{"command":"whoami"'));
+
+    const snakeSummary = classifyPermissionToolCall({
+      sessionId: "s1",
+      toolCall: {
+        toolCallId: "tc-n09-snake",
+        name: "run_shell",
+        kind: "execute",
+        rawInput: {
+          content: "B".repeat(400),
+          shell_command: "id",
+          file_path: "src/app.ts",
+        },
+      },
+    });
+    assert.ok(snakeSummary.rawInputSummary.includes('"file_path":"src/app.ts"'));
+    assert.ok(snakeSummary.rawInputSummary.includes('"shell_command":"id"'));
+
+    const protoPayload = JSON.parse('{"__proto__":{"admin":true},"content":"ok"}');
+    const protoSummary = classifyPermissionToolCall({
+      sessionId: "s1",
+      toolCall: {
+        toolCallId: "tc-n09-proto",
+        name: "edit_file",
+        kind: "edit",
+        rawInput: protoPayload,
+      },
+    });
+    assert.ok(protoSummary.rawInputSummary.includes('"__proto__":{"admin":true}'));
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
+test("HarnessAgentHostService respondOnce fails closed with deny if session closes while permission is pending", async () => {
+  let synth;
+  const hostResponses = [];
+  let resolvePermission;
+  const host = new HarnessAgentHostService({
+    command: process.execPath,
+    spawnProcess: () => {
+      synth = createSyntheticAcpChild((msg, ctx) => {
+        if (msg.id !== undefined && msg.method === undefined) {
+          hostResponses.push(msg);
+          return;
+        }
+        if (msg.method === "initialize") {
+          ctx.send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === "session/new") {
+          ctx.send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-close-perm" } });
+        } else if (msg.method === "session/close") {
+          ctx.send({ jsonrpc: "2.0", id: msg.id, result: {} });
+        }
+      });
+      void Promise.resolve().then(() => synth.emit("spawn"));
+      return synth;
+    },
+    onPermissionRequest: () =>
+      new Promise((resolve) => {
+        resolvePermission = resolve;
+      }),
+  });
+
+  try {
+    await host.start();
+    await host.initialize();
+    await host.newSession(repoRoot, []);
+
+    synth.stdout.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: "perm-closed-session",
+        method: "session/request_permission",
+        params: {
+          sessionId: "s-close-perm",
+          toolCall: { toolCallId: "tc-close", name: "edit_file" },
+          options: [{ optionId: "allow_once", kind: "allow_once" }],
+        },
+      })}\n`,
+    );
+    await new Promise((r) => setTimeout(r, 15));
+
+    await host.closeSession("s-close-perm");
+    resolvePermission("allow_once");
+    await new Promise((r) => setTimeout(r, 25));
+
+    const resp = hostResponses.find((r) => r.id === "perm-closed-session");
+    assert.equal(resp?.result?.decision, "deny");
+    assert.equal(resp?.result?.outcome?.outcome, "cancelled");
+  } finally {
+    await host.stop();
+  }
+});

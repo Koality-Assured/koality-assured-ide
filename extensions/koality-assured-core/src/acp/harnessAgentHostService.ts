@@ -891,11 +891,11 @@ export class HarnessAgentHostService {
         return;
       }
       this.pendingPermissionCount = Math.max(0, this.pendingPermissionCount - 1);
-      const safeDecision: AcpPermissionDecision = isValidPermissionDecision(
-        decision,
-      )
-        ? decision
-        : "deny";
+      const safeDecision: AcpPermissionDecision =
+        this.activeSessionIds.has(params.sessionId) &&
+        isValidPermissionDecision(decision)
+          ? decision
+          : "deny";
       this.sendResponse(
         request.id,
         buildPermissionResponseResult(params, safeDecision),

@@ -1366,3 +1366,69 @@ test("koality.compactSession handles empty, short, and ACP-only in-memory sessio
 
   await deactivate();
 });
+
+test("handleRuntimeConfigChange prompts Reload Window (not Restart Host) when stateDbPath changes with active host and sessionSync", async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ka-core-db-reload-"));
+  const mockAgentPath = path.join(repoRoot, "tests", "fixtures", "mock-acp-agent.mjs");
+  const configChangeListeners = [];
+  const infoMessageCalls = [];
+  let stateDbValue = path.join(tmpDir, "initial.db");
+
+  const mock = createMockVscode();
+  mock.api.window.showInformationMessage = async (message, ...items) => {
+    infoMessageCalls.push({ message, items });
+    return undefined;
+  };
+  mock.api.workspace = {
+    isTrusted: true,
+    onDidChangeConfiguration(listener) {
+      configChangeListeners.push(listener);
+      return { dispose() {} };
+    },
+    getConfiguration() {
+      return {
+        get(_key, fallback) {
+          return fallback;
+        },
+        inspect(key) {
+          if (key === "stateDbPath") {
+            return { key: "koality.stateDbPath", defaultValue: "", globalValue: stateDbValue };
+          }
+          if (key === "permissionMode") {
+            return { key: "koality.permissionMode", defaultValue: "ask", globalValue: "ask" };
+          }
+          if (key === "harnessBinaryPath") {
+            return { key: "koality.harnessBinaryPath", defaultValue: "koality-harness" };
+          }
+          return undefined;
+        },
+      };
+    },
+  };
+
+  t.after(async () => {
+    await deactivate();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const ext = await activate({ subscriptions: [] }, mock.api, {
+    enableSessionSync: true,
+    acpBinaryPath: process.execPath,
+    acpBinaryArgs: [mockAgentPath],
+    acpCwd: repoRoot,
+  });
+
+  await ext.ensureAgentHost();
+  assert.equal(ext.agentHost?.isRunning, true);
+
+  stateDbValue = path.join(tmpDir, "updated.db");
+  for (const listener of configChangeListeners) {
+    listener({ affectsConfiguration: (section) => section === "koality" });
+  }
+
+  const promptCall = infoMessageCalls.find((c) => /stateDbPath updated/.test(c.message));
+  assert.ok(promptCall, "Expected stateDbPath updated prompt");
+  assert.deepEqual(promptCall.items, ["Reload Window"]);
+
+  await deactivate();
+});

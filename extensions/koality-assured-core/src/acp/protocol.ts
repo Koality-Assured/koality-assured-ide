@@ -349,30 +349,80 @@ const DANGEROUS_INPUT_KEY_PATTERN =
   /^(command|cmd|shell_?command|command_?line|script|shell|exec|execute|args|argv|arg|executable|program|binary|bin|code|env|environment|cwd|working_?dir|working_?directory|url|uri|href|endpoint|interpreter|runtime|spawn|process|eval|inline)$/i;
 
 const PATH_LIKE_KEY_PATTERN =
-  /^(path|file_?path|target_?path|target_?file|uri|file|file_?name|destination|dest|dst|src|source|source_?path|dest_?path|target|old_?path|new_?path|notebook_?path|paths|files|targets|sources|destinations)$/i;
+  /^(path|file_?path|target_?path|target_?file|uri|file|file_?name|destination|dest|dst|src|source|source_?path|dest_?path|target|old_?path|new_?path|notebook_?path|paths|files|targets|sources|destinations|absolute_?path|relative_?path|output_?path|out_?path|output_?file|target_?dir|target_?directory|base_?dir|dir|directory|folder|location|locations|to|from|rename_?to|link_?target|symlink_?target)$/i;
 
 const SUMMARY_PRIORITY_KEYS: readonly string[] = [
   "path",
   "filepath",
   "targetpath",
+  "targetfile",
   "uri",
   "file",
+  "filename",
   "destination",
+  "dest",
+  "dst",
   "src",
+  "source",
+  "sourcepath",
+  "destpath",
+  "target",
+  "oldpath",
+  "newpath",
+  "notebookpath",
+  "paths",
+  "files",
+  "targets",
+  "sources",
+  "destinations",
+  "absolutepath",
+  "relativepath",
+  "outputpath",
+  "outpath",
+  "outputfile",
+  "targetdir",
+  "targetdirectory",
+  "basedir",
+  "dir",
+  "directory",
+  "folder",
+  "location",
+  "locations",
+  "to",
+  "from",
+  "renameto",
+  "linktarget",
+  "symlinktarget",
   "command",
   "cmd",
   "shellcommand",
   "commandline",
   "script",
+  "shell",
+  "exec",
+  "execute",
   "args",
   "argv",
-  "url",
-  "cwd",
-  "env",
-  "environment",
+  "arg",
   "executable",
   "program",
+  "binary",
+  "bin",
   "code",
+  "env",
+  "environment",
+  "cwd",
+  "workingdir",
+  "workingdirectory",
+  "url",
+  "href",
+  "endpoint",
+  "interpreter",
+  "runtime",
+  "spawn",
+  "process",
+  "eval",
+  "inline",
 ];
 
 const SUMMARY_PRIORITY_INDEX = new Map<string, number>(
@@ -383,6 +433,42 @@ const MAX_RAW_INPUT_DEPTH = 4;
 const MAX_RAW_INPUT_NODES = 256;
 const MAX_JSON_STRING_BYTES = 64 * 1024;
 const SENSITIVE_WORKSPACE_SEGMENTS = new Set([".git", ".vscode", ".harness"]);
+const WINDOWS_RESERVED_DEVICE_NAME_PATTERN =
+  /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+function normalizeSummaryKey(key: string): string {
+  return key.toLowerCase().replace(/_/g, "");
+}
+
+function isWindowsReservedDeviceName(segment: string): boolean {
+  const normalized = segment.replace(/[. ]+$/, "");
+  const dotIndex = normalized.indexOf(".");
+  const baseName = dotIndex === -1 ? normalized : normalized.slice(0, dotIndex);
+  return WINDOWS_RESERVED_DEVICE_NAME_PATTERN.test(baseName);
+}
+
+function isUnsafeWorkspaceSegment(
+  segment: string,
+  allowSingleDot = false,
+): boolean {
+  if (segment.length === 0) {
+    return false;
+  }
+  if (segment === "..") {
+    return true;
+  }
+  if (allowSingleDot && segment === ".") {
+    return false;
+  }
+  if (/[. ]+$/.test(segment)) {
+    return true;
+  }
+  const normalized = segment.toLowerCase().replace(/[. ]+$/, "");
+  if (SENSITIVE_WORKSPACE_SEGMENTS.has(normalized)) {
+    return true;
+  }
+  return isWindowsReservedDeviceName(segment);
+}
 
 export function sanitizePermissionText(
   value: unknown,
@@ -412,12 +498,11 @@ function summarizeRawInput(rawInput: unknown, maxChars = 160): string {
   if (typeof rawInput === "string") {
     return sanitizePermissionText(rawInput, maxChars);
   }
-  let target: unknown = rawInput;
   if (isPlainObject(rawInput)) {
     const entries = Object.entries(rawInput);
     entries.sort(([keyA], [keyB]) => {
-      const idxA = SUMMARY_PRIORITY_INDEX.get(keyA.toLowerCase());
-      const idxB = SUMMARY_PRIORITY_INDEX.get(keyB.toLowerCase());
+      const idxA = SUMMARY_PRIORITY_INDEX.get(normalizeSummaryKey(keyA));
+      const idxB = SUMMARY_PRIORITY_INDEX.get(normalizeSummaryKey(keyB));
       if (idxA !== undefined && idxB !== undefined) {
         return idxA - idxB;
       }
@@ -429,16 +514,24 @@ function summarizeRawInput(rawInput: unknown, maxChars = 160): string {
       }
       return 0;
     });
-    const ordered: Record<string, unknown> = {};
+    const serializedPairs: string[] = [];
     for (const [k, v] of entries) {
-      ordered[k] = v;
+      let serializedValue: string | undefined;
+      try {
+        serializedValue = JSON.stringify(v);
+      } catch {
+        serializedValue = JSON.stringify(String(v));
+      }
+      if (serializedValue !== undefined) {
+        serializedPairs.push(`${JSON.stringify(k)}:${serializedValue}`);
+      }
     }
-    target = ordered;
+    return sanitizePermissionText(`{${serializedPairs.join(",")}}`, maxChars);
   }
   try {
-    return sanitizePermissionText(JSON.stringify(target), maxChars);
+    return sanitizePermissionText(JSON.stringify(rawInput), maxChars);
   } catch {
-    return sanitizePermissionText(String(target), maxChars);
+    return sanitizePermissionText(String(rawInput), maxChars);
   }
 }
 
@@ -644,9 +737,32 @@ function extractTargetPathsFromRawInput(
   if (rawInput === undefined || rawInput === null) {
     return collected;
   }
+  if (typeof rawInput === "string") {
+    const trimmed = rawInput.trim();
+    if (!looksLikeJsonOrNested(trimmed)) {
+      return collected;
+    }
+    if (trimmed.length > MAX_JSON_STRING_BYTES) {
+      return null;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+    if (!isPlainObject(parsed)) {
+      return null;
+    }
+    return extractTargetPathsFromRawInput(parsed, depth + 1, state, collected);
+  }
   if (Array.isArray(rawInput)) {
     for (const item of rawInput) {
-      if (isPlainObject(item) || Array.isArray(item)) {
+      if (
+        isPlainObject(item) ||
+        Array.isArray(item) ||
+        (typeof item === "string" && looksLikeJsonOrNested(item.trim()))
+      ) {
         if (
           extractTargetPathsFromRawInput(item, depth + 1, state, collected) ===
           null
@@ -667,8 +783,18 @@ function extractTargetPathsFromRawInput(
         continue;
       }
       if (typeof value === "string") {
-        if (value.trim().length === 0) {
+        const trimmed = value.trim();
+        if (trimmed.length === 0) {
           return null;
+        }
+        if (looksLikeJsonOrNested(trimmed)) {
+          if (
+            extractTargetPathsFromRawInput(value, depth + 1, state, collected) ===
+            null
+          ) {
+            return null;
+          }
+          continue;
         }
         collected.push(value);
         continue;
@@ -676,10 +802,24 @@ function extractTargetPathsFromRawInput(
       if (Array.isArray(value)) {
         for (const item of value) {
           if (typeof item === "string") {
-            if (item.trim().length === 0) {
+            const trimmedItem = item.trim();
+            if (trimmedItem.length === 0) {
               return null;
             }
-            collected.push(item);
+            if (looksLikeJsonOrNested(trimmedItem)) {
+              if (
+                extractTargetPathsFromRawInput(
+                  item,
+                  depth + 1,
+                  state,
+                  collected,
+                ) === null
+              ) {
+                return null;
+              }
+            } else {
+              collected.push(item);
+            }
           } else if (isPlainObject(item) || Array.isArray(item)) {
             if (
               extractTargetPathsFromRawInput(
@@ -709,7 +849,11 @@ function extractTargetPathsFromRawInput(
       return null;
     }
 
-    if (isPlainObject(value) || Array.isArray(value)) {
+    if (
+      isPlainObject(value) ||
+      Array.isArray(value) ||
+      (typeof value === "string" && looksLikeJsonOrNested(value.trim()))
+    ) {
       if (
         extractTargetPathsFromRawInput(value, depth + 1, state, collected) ===
         null
@@ -736,7 +880,8 @@ function isPathStrictlyInsideRoot(
     rel.length === 0 ||
     rel === "." ||
     /^\.\.(?:[\\/]|$)/.test(rel) ||
-    path.isAbsolute(rel)
+    path.isAbsolute(rel) ||
+    rel.includes(":")
   ) {
     return false;
   }
@@ -744,7 +889,7 @@ function isPathStrictlyInsideRoot(
     .split(/[\\/]+/)
     .filter((seg) => seg.length > 0)
     .map((seg) => seg.toLowerCase());
-  if (segments.some((seg) => SENSITIVE_WORKSPACE_SEGMENTS.has(seg))) {
+  if (segments.some((seg) => isUnsafeWorkspaceSegment(seg, false))) {
     return false;
   }
   return true;
@@ -770,15 +915,18 @@ function isSafeTargetPathWithinRoots(
   if (isUncPath(trimmed)) {
     return false;
   }
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^[A-Za-z]:[\\/]/.test(trimmed)) {
+  const withoutDrivePrefix = /^[A-Za-z]:[\\/]/.test(trimmed)
+    ? trimmed.slice(2)
+    : trimmed;
+  if (withoutDrivePrefix.includes(":")) {
     return false;
   }
   if (process.platform === "win32" && /^[\\/]/.test(trimmed)) {
     return false;
   }
 
-  const rawSegments = trimmed.split(/[\\/]+/);
-  if (rawSegments.some((seg) => seg === "..")) {
+  const rawSegments = rawPath.split(/[\\/]+/);
+  if (rawSegments.some((seg) => isUnsafeWorkspaceSegment(seg, true))) {
     return false;
   }
 

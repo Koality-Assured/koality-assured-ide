@@ -296,7 +296,7 @@ test("CompactionService builds deterministic summaries, preserves citations & to
       sessionId: session.id,
       messageOrder: 1,
       role: "user",
-      content: "Check [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110) and file:///workspace/app/src/main.ts#L10-L20",
+      content: `Check [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110) and ${"detailed context ".repeat(5)}file:///workspace/app/src/main.ts#L10-L20`,
       inputTokens: null,
       outputTokens: null,
       providerData: null,
@@ -374,11 +374,11 @@ test("CompactionService builds deterministic summaries, preserves citations & to
   // Tool-boundary preservation pulls m3 (assistant tool_call) and m4 (tool) together into retained tail.
   const summaryA = compaction.buildCompactionSummary(session, messages, {
     keepLastMessages: 4,
-    maxExcerptChars: 60,
+    maxExcerptChars: 140,
   });
   const summaryB = compaction.buildCompactionSummary(session, [...messages].reverse(), {
     keepLastMessages: 4,
-    maxExcerptChars: 60,
+    maxExcerptChars: 140,
   });
   assert.equal(summaryA, summaryB);
 
@@ -392,7 +392,7 @@ test("CompactionService builds deterministic summaries, preserves citations & to
 
   const checkpoint = compaction.createCheckpoint(session, messages, {
     keepLastMessages: 4,
-    maxExcerptChars: 60,
+    maxExcerptChars: 140,
   });
 
   assert.equal(checkpoint.sessionId, session.id);
@@ -839,4 +839,66 @@ test("CompactionService honors afterOrder to skip previously compacted message o
   assert.ok(second.summary.includes("msg 4"));
   assert.ok(second.summary.includes("msg 5"));
   assert.ok(second.summary.includes("msg 6"));
+});
+
+test("CompactionService caps formatted message excerpt including preserved citations to maxExcerptChars", () => {
+  const compaction = new CompactionService();
+  const session = {
+    id: "sess-bounded-citations",
+    title: "Bounded Citations",
+    cwd: "/workspace/app",
+    provider: "anthropic",
+    model: "claude",
+    busyMode: "interrupt",
+    createdAt: "2026-12-16T12:00:00Z",
+    updatedAt: "2026-12-16T12:05:00Z",
+  };
+  const manyCitations = Array.from(
+    { length: 20 },
+    (_, idx) => `https://example.com/citation/${idx}`
+  ).join(" ");
+  const messages = [
+    {
+      id: "m-1",
+      sessionId: session.id,
+      messageOrder: 1,
+      role: "assistant",
+      content: `${"Detailed technical prose. ".repeat(10)}${manyCitations}`,
+      inputTokens: 10,
+      outputTokens: 20,
+      providerData: null,
+      createdAt: "2026-12-16T12:00:01Z",
+    },
+    {
+      id: "m-2",
+      sessionId: session.id,
+      messageOrder: 2,
+      role: "user",
+      content: "keep",
+      inputTokens: 5,
+      outputTokens: 0,
+      providerData: null,
+      createdAt: "2026-12-16T12:00:02Z",
+    },
+  ];
+
+  for (const maxExcerptChars of [20, 60, 120, 240]) {
+    const summary = compaction.buildCompactionSummary(session, messages, {
+      keepLastMessages: 1,
+      maxExcerptChars,
+    });
+    const entryLine = summary
+      .split("\n")
+      .find((line) => line.startsWith("- **[#1 assistant]**"));
+    assert.ok(entryLine, "Expected #1 assistant entry line");
+    const body = entryLine.replace(/^- \*\*\[#1 assistant\]\*\* \(tokens: in=10, out=20\): /, "");
+    assert.ok(
+      body.length <= maxExcerptChars,
+      `Expected excerpt body length (${body.length}) <= ${maxExcerptChars}`
+    );
+    if (maxExcerptChars >= 60) {
+      assert.match(body, /\[preserved citations:/);
+      assert.ok(body.includes("https://example.com/citation/0"));
+    }
+  }
 });
