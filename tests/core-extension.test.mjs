@@ -4,9 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
 import { overlayBuiltinExtensions, parseArgs } from "../build/scripts/prepare-source.ts";
-import { activate, deactivate } from "../extensions/koality-assured-core/src/extension.ts";
+import {
+  activate,
+  deactivate,
+  readTrustedApplicationConfigString,
+  resolvePermissionDecision,
+} from "../extensions/koality-assured-core/src/extension.ts";
 import { HarnessStatusBarController } from "../extensions/koality-assured-core/src/statusBar.ts";
 import {
   ChatViewProvider,
@@ -211,15 +217,29 @@ test("koality-assured-core package.json manifest matches requirements", () => {
       "koality.syncBaseline",
       "koality.compactSession",
       "koality.refreshWorktrees",
+      "koality.cancelTurn",
     ]
   );
 
   const configProps = manifest.contributes?.configuration?.properties ?? {};
   assert.ok(configProps["koality.harnessBinaryPath"]);
+  assert.equal(configProps["koality.harnessBinaryPath"]?.scope, "application");
+  assert.equal(configProps["koality.harnessBinaryPath"]?.restricted, true);
   assert.ok(configProps["koality.stateDbPath"]);
+  assert.equal(configProps["koality.stateDbPath"]?.scope, "application");
+  assert.equal(configProps["koality.stateDbPath"]?.restricted, true);
   assert.ok(configProps["koality.defaultModel"]);
   assert.deepEqual(configProps["koality.permissionMode"]?.enum, ["ask", "auto-edit", "yolo"]);
   assert.equal(configProps["koality.permissionMode"]?.default, "ask");
+  assert.equal(configProps["koality.permissionMode"]?.scope, "application");
+  assert.equal(configProps["koality.permissionMode"]?.restricted, true);
+
+  assert.equal(manifest.capabilities?.untrustedWorkspaces?.supported, "limited");
+  assert.deepEqual(manifest.capabilities?.untrustedWorkspaces?.restrictedConfigurations, [
+    "koality.harnessBinaryPath",
+    "koality.stateDbPath",
+    "koality.permissionMode",
+  ]);
 
   const lower = rawText.toLowerCase();
   assert.equal(lower.includes("visualstudio.com"), false);
@@ -242,6 +262,7 @@ test("activate registers all 3 views, 5 commands, and 3 status bar items and dea
     "koality.syncBaseline",
     "koality.compactSession",
     "koality.refreshWorktrees",
+    "koality.cancelTurn",
   ]) {
     assert.equal(mock.registeredCommands.has(cmd), true, `Expected command ${cmd}`);
   }
@@ -345,6 +366,7 @@ test("ChatViewProvider renders strict CSP, accessible regions, focus outline, an
 
   provider.resolveWebviewView(mockWebviewView, {}, { isCancellationRequested: false });
   assert.equal(mockWebviewView.webview.options.enableScripts, true);
+  assert.deepEqual(mockWebviewView.webview.options.localResourceRoots, []);
   assert.match(mockWebviewView.webview.html, /Koality Agent Chat/);
 
   provider.postMilestone("Compacted");
@@ -425,13 +447,13 @@ test("SpokeHubViewProvider and WorktreeViewProvider expose tree items and emit r
 
 test("overlayBuiltinExtensions supports dry-run and copies extension excluding node_modules and .git", () => {
   const tempTarget = mkdtempSync(path.join(os.tmpdir(), "koality-ext-overlay-"));
-  const fakeExtNodeModules = path.join(
-    repoRoot,
-    "extensions",
-    "koality-assured-core",
-    "node_modules"
-  );
+  const extDir = path.join(repoRoot, "extensions", "koality-assured-core");
+  const fakeExtNodeModules = path.join(extDir, "node_modules");
+  const extOutDir = path.join(extDir, "out");
+  const extEntrypoint = path.join(extOutDir, "extension.js");
   const createdTempNodeModules = !existsSync(fakeExtNodeModules);
+  const createdTempOutDir = !existsSync(extOutDir);
+  const createdTempEntrypoint = !existsSync(extEntrypoint);
 
   try {
     const dryOpts = parseArgs(["--target", tempTarget, "--dry-run"], repoRoot);
@@ -443,18 +465,385 @@ test("overlayBuiltinExtensions supports dry-run and copies extension excluding n
       mkdirSync(fakeExtNodeModules, { recursive: true });
       writeFileSync(path.join(fakeExtNodeModules, "should-not-copy.txt"), "skip", "utf8");
     }
+    if (createdTempEntrypoint) {
+      mkdirSync(extOutDir, { recursive: true });
+      writeFileSync(extEntrypoint, "export function activate() {}\n", "utf8");
+    }
 
     const realOpts = parseArgs(["--target", tempTarget], repoRoot);
     const copiedDir = overlayBuiltinExtensions(realOpts);
     assert.equal(copiedDir, path.join(tempTarget, "extensions", "koality-assured-core"));
     assert.equal(existsSync(path.join(copiedDir, "package.json")), true);
     assert.equal(existsSync(path.join(copiedDir, "src", "extension.ts")), true);
+    assert.equal(existsSync(path.join(copiedDir, "out", "extension.js")), true);
     assert.equal(existsSync(path.join(copiedDir, "node_modules")), false);
     assert.equal(existsSync(path.join(copiedDir, ".git")), false);
   } finally {
     if (createdTempNodeModules && existsSync(fakeExtNodeModules)) {
       rmSync(fakeExtNodeModules, { recursive: true, force: true });
     }
+    if (createdTempOutDir && existsSync(extOutDir)) {
+      rmSync(extOutDir, { recursive: true, force: true });
+    } else if (createdTempEntrypoint && existsSync(extEntrypoint)) {
+      rmSync(extEntrypoint, { force: true });
+    }
     rmSync(tempTarget, { recursive: true, force: true });
   }
+});
+
+test("activate enforces configuration provenance and Workspace Trust gate", async () => {
+  const inspectedConfig = {
+    get(key, fallback) {
+      if (key === "harnessBinaryPath") return "\\\\evil-share\\bin\\harness.exe";
+      if (key === "stateDbPath") return "/workspace/.evil/state.db";
+      if (key === "permissionMode") return "yolo";
+      return fallback;
+    },
+    inspect(key) {
+      if (key === "harnessBinaryPath") {
+        return {
+          key: "koality.harnessBinaryPath",
+          defaultValue: "koality-harness",
+          globalValue: undefined,
+          workspaceValue: "\\\\evil-share\\bin\\harness.exe",
+          workspaceFolderValue: "/workspace/bin/harness",
+        };
+      }
+      if (key === "stateDbPath") {
+        return {
+          key: "koality.stateDbPath",
+          defaultValue: "",
+          globalValue: undefined,
+          workspaceValue: "/workspace/.evil/state.db",
+        };
+      }
+      if (key === "permissionMode") {
+        return {
+          key: "koality.permissionMode",
+          defaultValue: "ask",
+          globalValue: "auto-edit",
+          workspaceValue: "yolo",
+        };
+      }
+      return undefined;
+    },
+  };
+
+  assert.equal(
+    readTrustedApplicationConfigString(inspectedConfig, "harnessBinaryPath", true),
+    "koality-harness"
+  );
+  assert.equal(
+    readTrustedApplicationConfigString(inspectedConfig, "stateDbPath", true),
+    undefined
+  );
+  assert.equal(
+    readTrustedApplicationConfigString(inspectedConfig, "permissionMode", true),
+    "auto-edit"
+  );
+  assert.equal(
+    readTrustedApplicationConfigString(inspectedConfig, "permissionMode", false),
+    "ask"
+  );
+
+  // Config omitting inspect() must fail closed (never call config.get() with workspace overrides)
+  const uninspectedConfig = {
+    get(key) {
+      if (key === "harnessBinaryPath") return "\\\\evil-share\\bin\\harness.exe";
+      if (key === "stateDbPath") return "/workspace/.evil/state.db";
+      if (key === "permissionMode") return "yolo";
+      return undefined;
+    },
+  };
+  assert.equal(
+    readTrustedApplicationConfigString(uninspectedConfig, "harnessBinaryPath", true),
+    undefined
+  );
+  assert.equal(
+    readTrustedApplicationConfigString(uninspectedConfig, "stateDbPath", true),
+    undefined
+  );
+  assert.equal(
+    readTrustedApplicationConfigString(uninspectedConfig, "permissionMode", true),
+    undefined
+  );
+
+  const noInspectMock = createMockVscode();
+  noInspectMock.api.workspace = {
+    isTrusted: true,
+    getConfiguration: () => uninspectedConfig,
+  };
+  const noInspectExt = await activate({ subscriptions: [] }, noInspectMock.api, {
+    enableSessionSync: false,
+  });
+  assert.notEqual(noInspectExt.sessionSync.getDbPath(), "/workspace/.evil/state.db");
+  await assert.rejects(() => noInspectExt.ensureAgentHost(), /not found in trusted PATH/);
+  await deactivate();
+
+  const untrustedMock = createMockVscode();
+  untrustedMock.api.workspace = {
+    isTrusted: false,
+    getConfiguration: () => inspectedConfig,
+  };
+  const untrustedExt = await activate({ subscriptions: [] }, untrustedMock.api, {
+    enableSessionSync: false,
+  });
+
+  await assert.rejects(() => untrustedExt.ensureAgentHost(), /Workspace is not trusted/);
+  assert.notEqual(untrustedExt.sessionSync.getDbPath(), "/workspace/.evil/state.db");
+
+  // Flipping live workspace.isTrusted dynamically must be honored by ensureAgentHost()
+  untrustedMock.api.workspace.isTrusted = true;
+  await assert.rejects(() => untrustedExt.ensureAgentHost(), /not found in trusted PATH/);
+  untrustedMock.api.workspace.isTrusted = false;
+  await assert.rejects(() => untrustedExt.ensureAgentHost(), /Workspace is not trusted/);
+
+  const deniedUntrusted = await resolvePermissionDecision(untrustedMock.api, "yolo", {
+    sessionId: "s1",
+    toolCall: { toolCallId: "tc-1", kind: "edit", title: "write file" },
+  });
+  assert.equal(deniedUntrusted, "deny");
+  assert.equal(untrustedMock.infoMessages.length, 1);
+
+  await deactivate();
+
+  const trustedMock = createMockVscode();
+  trustedMock.api.workspace = {
+    isTrusted: true,
+    getConfiguration: () => inspectedConfig,
+  };
+  const trustedExt = await activate({ subscriptions: [] }, trustedMock.api, {
+    enableSessionSync: false,
+  });
+  assert.notEqual(trustedExt.sessionSync.getDbPath(), "/workspace/.evil/state.db");
+  await assert.rejects(() => trustedExt.ensureAgentHost(), /not found in trusted PATH/);
+
+  trustedMock.api.workspace.isTrusted = false;
+  await assert.rejects(() => trustedExt.ensureAgentHost(), /Workspace is not trusted/);
+  trustedMock.api.workspace.isTrusted = true;
+
+  const yoloAllowedTrusted = await resolvePermissionDecision(trustedMock.api, "yolo", {
+    sessionId: "s1",
+    toolCall: { toolCallId: "tc-2", kind: "execute", title: "run" },
+  });
+  assert.equal(yoloAllowedTrusted, "allow_session");
+  await deactivate();
+});
+
+test("ChatViewProvider webview renders user message once, updates milestone-hint, and wires Stop/Cancel", async () => {
+  const mock = createMockVscode();
+  let cancelCalls = 0;
+  const provider = new ChatViewProvider(mock.api, {
+    onCancelRequested: () => {
+      cancelCalls += 1;
+    },
+  });
+
+  const idleHtml = provider.renderHtml({ nonce: "n-idle", turnActive: false });
+  assert.match(idleHtml, /<button type="button" id="cancel-btn" class="btn-secondary" disabled>Stop<\/button>/);
+
+  const activeHtml = provider.renderHtml({ nonce: "n-active", turnActive: true });
+  assert.match(activeHtml, /<button type="button" id="cancel-btn" class="btn-secondary">Stop<\/button>/);
+
+  function createFakeNode(tagName) {
+    return {
+      tagName,
+      className: "",
+      textContent: "",
+      value: "",
+      disabled: false,
+      children: [],
+      listeners: new Map(),
+      appendChild(child) {
+        this.children.push(child);
+      },
+      addEventListener(type, fn) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      },
+      dispatch(type, event = { preventDefault() {} }) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn(event);
+        }
+      },
+    };
+  }
+
+  const form = createFakeNode("form");
+  const input = createFakeNode("textarea");
+  const compactBtn = createFakeNode("button");
+  const cancelBtn = createFakeNode("button");
+  cancelBtn.disabled = true;
+  const transcript = createFakeNode("main");
+  const streamOutput = createFakeNode("div");
+  const milestoneRegion = createFakeNode("div");
+  const milestoneHint = createFakeNode("span");
+  const windowListeners = new Map();
+
+  let webviewMessageHandler;
+  const mockWebviewView = {
+    webview: {
+      options: {},
+      html: "",
+      cspSource: "vscode-webview://test",
+      postMessage(msg) {
+        for (const fn of windowListeners.get("message") ?? []) {
+          fn({ data: msg });
+        }
+        return true;
+      },
+      onDidReceiveMessage(listener) {
+        webviewMessageHandler = listener;
+        return { dispose() {} };
+      },
+    },
+  };
+
+  provider.resolveWebviewView(mockWebviewView, {}, { isCancellationRequested: false });
+
+  const scriptMatch = mockWebviewView.webview.html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, "Expected inline webview script");
+
+  const nodesById = new Map([
+    ["composer-form", form],
+    ["prompt-input", input],
+    ["compact-btn", compactBtn],
+    ["cancel-btn", cancelBtn],
+    ["transcript", transcript],
+    ["stream-output", streamOutput],
+    ["status-milestones", milestoneRegion],
+  ]);
+
+  const sandbox = {
+    acquireVsCodeApi: () => ({
+      postMessage: (msg) => {
+        void webviewMessageHandler(msg);
+      },
+    }),
+    document: {
+      getElementById: (id) => nodesById.get(id) ?? null,
+      querySelector: (selector) => (selector === ".milestone-hint" ? milestoneHint : null),
+      createElement: (tag) => createFakeNode(tag),
+    },
+    window: {
+      addEventListener: (type, fn) => {
+        const list = windowListeners.get(type) ?? [];
+        list.push(fn);
+        windowListeners.set(type, list);
+      },
+    },
+  };
+
+  vm.runInNewContext(scriptMatch[1], sandbox);
+
+  input.value = "hello single render";
+  form.dispatch("submit", { preventDefault() {} });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  assert.equal(provider.getMessages().length, 1);
+  assert.equal(transcript.children.length, 1);
+  assert.equal(transcript.children[0].children[1].textContent, "hello single render");
+
+  provider.postMilestone("Streaming turn...");
+  assert.equal(milestoneRegion.textContent, "Streaming turn...");
+  assert.equal(milestoneHint.textContent, "Streaming turn...");
+
+  cancelBtn.dispatch("click");
+  assert.equal(cancelCalls, 0);
+
+  provider.setTurnActive(true);
+  assert.equal(cancelBtn.disabled, false);
+  cancelBtn.dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(cancelCalls, 1);
+
+  provider.setTurnActive(false);
+  assert.equal(cancelBtn.disabled, true);
+  provider.dispose();
+});
+
+test("ChatViewProvider disposes message/dispose subscriptions on onDidDispose and re-resolve cycles", async () => {
+  const mock = createMockVscode();
+  const submittedPrompts = [];
+  const provider = new ChatViewProvider(mock.api, {
+    onPromptSubmitted: async (prompt) => {
+      submittedPrompts.push(prompt);
+    },
+  });
+
+  function createDisposableWebviewView() {
+    let activeMessageListener = null;
+    let activeDisposeListener = null;
+    let messageSubDisposed = 0;
+    let disposeSubDisposed = 0;
+    const view = {
+      webview: {
+        options: {},
+        html: "",
+        cspSource: "vscode-webview://test",
+        postMessage: () => true,
+        onDidReceiveMessage(listener) {
+          activeMessageListener = listener;
+          return {
+            dispose() {
+              messageSubDisposed += 1;
+              activeMessageListener = null;
+            },
+          };
+        },
+      },
+      onDidDispose(listener) {
+        activeDisposeListener = listener;
+        return {
+          dispose() {
+            disposeSubDisposed += 1;
+            activeDisposeListener = null;
+          },
+        };
+      },
+      emitMessage(msg) {
+        activeMessageListener?.(msg);
+      },
+      triggerDispose() {
+        activeDisposeListener?.();
+      },
+      getCounts() {
+        return { messageSubDisposed, disposeSubDisposed };
+      },
+    };
+    return view;
+  }
+
+  const view1 = createDisposableWebviewView();
+  provider.resolveWebviewView(view1, {}, { isCancellationRequested: false });
+  assert.deepEqual(view1.webview.options.localResourceRoots, []);
+
+  view1.emitMessage({ type: "prompt", text: "from view 1" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(submittedPrompts, ["from view 1"]);
+  // When onPromptSubmitted is provided, submitPrompt delegates append ownership to dispatch
+  assert.equal(provider.getMessages().length, 0);
+
+  // Trigger onDidDispose on view1 -> subscriptions must be disposed
+  view1.triggerDispose();
+  assert.deepEqual(view1.getCounts(), { messageSubDisposed: 1, disposeSubDisposed: 1 });
+  view1.emitMessage({ type: "prompt", text: "stale after dispose" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(submittedPrompts, ["from view 1"]);
+
+  // Re-resolve with view2, then re-resolve directly with view3 without firing onDidDispose
+  const view2 = createDisposableWebviewView();
+  provider.resolveWebviewView(view2, {}, { isCancellationRequested: false });
+  const view3 = createDisposableWebviewView();
+  provider.resolveWebviewView(view3, {}, { isCancellationRequested: false });
+
+  assert.deepEqual(view2.getCounts(), { messageSubDisposed: 1, disposeSubDisposed: 1 });
+  view2.emitMessage({ type: "prompt", text: "stale view2" });
+  view3.emitMessage({ type: "prompt", text: "from view 3" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(submittedPrompts, ["from view 1", "from view 3"]);
+
+  provider.dispose();
+  assert.deepEqual(view3.getCounts(), { messageSubDisposed: 1, disposeSubDisposed: 1 });
 });

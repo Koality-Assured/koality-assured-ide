@@ -22,6 +22,8 @@ export interface PrepareOptions {
 
 const TAG_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?$/;
 const ALLOWED_REPO_PATTERN = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\.git$/;
+const DEFAULT_EXTENSION_MAIN = "./out/extension.js";
+const SCRIPT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 export function loadUpstreamConfig(repoRoot: string): UpstreamConfig {
   const configPath = path.join(repoRoot, "build", "upstream.json");
@@ -190,6 +192,49 @@ function overlayBrandingAssets(options: PrepareOptions): void {
   }
 }
 
+export function resolveExtensionEntrypoint(extDir: string): string {
+  const pkgPath = path.join(extDir, "package.json");
+  let mainRel = DEFAULT_EXTENSION_MAIN;
+  if (existsSync(pkgPath)) {
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { main?: unknown };
+    if (typeof pkg.main === "string" && pkg.main.trim().length > 0) {
+      mainRel = pkg.main.trim();
+    }
+  }
+  const resolved = path.resolve(extDir, mainRel);
+  const rel = path.relative(extDir, resolved);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Invalid built-in extension main entrypoint outside extension directory: ${mainRel}`);
+  }
+  return resolved;
+}
+
+export function buildBuiltinExtension(repoRoot: string): string {
+  const extDir = path.join(repoRoot, "extensions", "koality-assured-core");
+  const tsconfigPath = path.join(extDir, "tsconfig.json");
+  if (!existsSync(tsconfigPath)) {
+    throw new Error(`Missing built-in extension tsconfig at ${tsconfigPath}`);
+  }
+
+  const tscPath = path.join(SCRIPT_REPO_ROOT, "node_modules", "typescript", "bin", "tsc");
+  if (!existsSync(tscPath)) {
+    throw new Error(`TypeScript compiler not found at ${tscPath}; run "npm ci" first.`);
+  }
+
+  console.log("[prepare-source] Building built-in extension: extensions/koality-assured-core");
+  execFileSync(process.execPath, [tscPath, "-p", tsconfigPath], {
+    cwd: repoRoot,
+    shell: false,
+    stdio: "inherit",
+  });
+
+  const entrypoint = resolveExtensionEntrypoint(extDir);
+  if (!existsSync(entrypoint)) {
+    throw new Error(`Built-in extension build succeeded, but entrypoint is missing: ${entrypoint}`);
+  }
+  return entrypoint;
+}
+
 export function overlayBuiltinExtensions(options: PrepareOptions): string | undefined {
   const srcDir = path.join(options.repoRoot, "extensions", "koality-assured-core");
   const destDir = path.join(options.targetDir, "extensions", "koality-assured-core");
@@ -198,9 +243,18 @@ export function overlayBuiltinExtensions(options: PrepareOptions): string | unde
     return undefined;
   }
 
-  if (options.dryRun) {
-    console.log(`[prepare-source] Would overlay built-in extension: extensions/koality-assured-core -> ${destDir}`);
+  if (options.dryRun || options.checkOnly) {
+    if (options.dryRun) {
+      console.log(`[prepare-source] Would overlay built-in extension: extensions/koality-assured-core -> ${destDir}`);
+    }
     return destDir;
+  }
+
+  const entrypoint = resolveExtensionEntrypoint(srcDir);
+  if (!existsSync(entrypoint)) {
+    throw new Error(
+      `Missing compiled built-in extension entrypoint at ${entrypoint}. Run "npm run build:ext" before overlaying.`
+    );
   }
 
   rmSync(destDir, { recursive: true, force: true });
@@ -238,6 +292,7 @@ export function prepareSource(options: PrepareOptions): void {
 
   if (!options.checkOnly) {
     overlayBrandingAssets(options);
+    buildBuiltinExtension(options.repoRoot);
     overlayBuiltinExtensions(options);
   }
   console.log("[prepare-source] Done.");

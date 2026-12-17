@@ -35,6 +35,9 @@ jobs:
       - name: Run TypeScript check
         run: npm run typecheck
 
+      - name: Build built-in extension
+        run: npm run build:ext
+
       - name: Run unit tests
         run: npm test
 

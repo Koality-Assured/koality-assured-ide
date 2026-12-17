@@ -114,8 +114,17 @@ export interface ExtensionContext {
   readonly globalStorageUri?: unknown;
 }
 
+export interface WorkspaceConfigurationInspection<T> {
+  readonly key: string;
+  readonly defaultValue?: T;
+  readonly globalValue?: T;
+  readonly workspaceValue?: T;
+  readonly workspaceFolderValue?: T;
+}
+
 export interface WorkspaceConfiguration {
   get<T>(section: string, defaultValue?: T): T;
+  inspect?<T>(section: string): WorkspaceConfigurationInspection<T> | undefined;
 }
 
 export interface VscodeApi {
@@ -139,6 +148,8 @@ export interface VscodeApi {
     executeCommand(command: string, ...rest: unknown[]): Promise<unknown>;
   };
   readonly workspace?: {
+    readonly isTrusted?: boolean;
+    readonly onDidGrantWorkspaceTrust?: Event<void>;
     getConfiguration(section?: string): WorkspaceConfiguration;
   };
   readonly EventEmitter: new <T>() => EventEmitter<T>;

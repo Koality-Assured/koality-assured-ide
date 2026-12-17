@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -14,6 +22,7 @@ import {
   buildScrubbedEnv,
   killProcessTree,
   resolveSafeBinaryPath,
+  resolveTrustedWindowsTaskkillPath,
 } from "../extensions/koality-assured-core/src/acp/processTree.ts";
 import {
   createNdjsonLineParser,
@@ -76,6 +85,45 @@ test("resolveSafeBinaryPath validates absolute, PATH, and rejects relative or mi
       () => resolveSafeBinaryPath("missing-binary-xyz", tempDir),
       /not found/,
     );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveSafeBinaryPath rejects remote UNC paths as direct arguments and PATH entries", () => {
+  const uncPaths = [
+    "\\\\fileserver\\share\\koality-harness.exe",
+    "//fileserver/share/koality-harness",
+    "\\\\?\\UNC\\fileserver\\share\\koality-harness.exe",
+    "//?/UNC/fileserver/share/koality-harness",
+  ];
+  for (const unc of uncPaths) {
+    assert.throws(() => resolveSafeBinaryPath(unc), /UNC/);
+  }
+
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "acp-unc-path-"));
+  try {
+    const exeName = process.platform === "win32" ? "safe-harness.exe" : "safe-harness";
+    const safeBin = path.join(tempDir, exeName);
+    writeFileSync(safeBin, "binary-placeholder", "utf8");
+    if (process.platform !== "win32") {
+      chmodSync(safeBin, 0o755);
+    }
+
+    assert.throws(
+      () =>
+        resolveSafeBinaryPath(
+          "safe-harness",
+          ["\\\\fileserver\\share", "//fileserver/share"].join(path.delimiter),
+        ),
+      /not found/,
+    );
+
+    const resolved = resolveSafeBinaryPath(
+      "safe-harness",
+      ["\\\\fileserver\\share", "//fileserver/share", tempDir].join(path.delimiter),
+    );
+    assert.equal(resolved, path.normalize(safeBin));
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -457,5 +505,425 @@ test("HarnessAgentHostService rejects hung requests after requestTimeoutMs", asy
     );
   } finally {
     await host.stop();
+  }
+});
+
+test("resolveTrustedWindowsTaskkillPath and killProcessTree enforce trusted System32 path, symlink containment, and error propagation", async () => {
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), "acp-win-root-"));
+  const evilDir = mkdtempSync(path.join(os.tmpdir(), "acp-win-evil-"));
+  const junctionRoot = mkdtempSync(path.join(os.tmpdir(), "acp-win-junc-"));
+  try {
+    const sys32Dir = path.join(tempRoot, "System32");
+    mkdirSync(sys32Dir, { recursive: true });
+    const fakeTaskkill = path.join(sys32Dir, "taskkill.exe");
+    writeFileSync(fakeTaskkill, "stub", "utf8");
+
+    assert.throws(
+      () => resolveTrustedWindowsTaskkillPath({}, "linux"),
+      /missing or invalid/,
+    );
+    assert.throws(
+      () => resolveTrustedWindowsTaskkillPath({ SystemRoot: "\\\\evil\\share" }, "win32"),
+      /UNC/,
+    );
+    assert.throws(
+      () => resolveTrustedWindowsTaskkillPath({ SystemRoot: "\\Windows" }, "win32"),
+      /local drive absolute/,
+    );
+    assert.throws(
+      () => resolveTrustedWindowsTaskkillPath({ SystemRoot: "C:Windows" }, "win32"),
+      /local drive absolute/,
+    );
+    assert.throws(
+      () =>
+        resolveTrustedWindowsTaskkillPath(
+          { SystemRoot: `${tempRoot}${path.sep}..${path.sep}${path.basename(tempRoot)}` },
+          "linux",
+        ),
+      /relative segments/,
+    );
+    assert.throws(
+      () => resolveTrustedWindowsTaskkillPath({ SystemRoot: os.tmpdir() }, "linux"),
+      /not found/,
+    );
+
+    const resolved = resolveTrustedWindowsTaskkillPath(
+      { SystemRoot: tempRoot },
+      process.platform,
+    );
+    assert.equal(resolved, realpathSync(fakeTaskkill));
+
+    // Symlink/junction checks on SystemRoot and System32
+    const symType = process.platform === "win32" ? "junction" : "dir";
+    const evilSys32Target = path.join(evilDir, "EvilBin");
+    mkdirSync(evilSys32Target, { recursive: true });
+    writeFileSync(path.join(evilSys32Target, "taskkill.exe"), "evil", "utf8");
+
+    const juncSys32 = path.join(junctionRoot, "System32");
+    symlinkSync(evilSys32Target, juncSys32, symType);
+    assert.throws(
+      () => resolveTrustedWindowsTaskkillPath({ SystemRoot: junctionRoot }, process.platform),
+      /symbolic link/,
+    );
+
+    const juncSystemRoot = path.join(evilDir, "RootLink");
+    symlinkSync(tempRoot, juncSystemRoot, symType);
+    assert.throws(
+      () => resolveTrustedWindowsTaskkillPath({ SystemRoot: juncSystemRoot }, process.platform),
+      /symbolic link/,
+    );
+
+    // File-level symlink & realpath containment escape checks via fsOps
+    assert.throws(
+      () =>
+        resolveTrustedWindowsTaskkillPath({ SystemRoot: "C:\\Windows" }, "win32", {
+          lstatSync: (target) => ({
+            isSymbolicLink: () => target.toLowerCase().endsWith("taskkill.exe"),
+            isDirectory: () => !target.toLowerCase().endsWith("taskkill.exe"),
+            isFile: () => target.toLowerCase().endsWith("taskkill.exe"),
+          }),
+          realpathSync: (target) => target,
+        }),
+      /symbolic link/,
+    );
+    assert.throws(
+      () =>
+        resolveTrustedWindowsTaskkillPath({ SystemRoot: "C:\\Windows" }, "win32", {
+          lstatSync: (target) => ({
+            isSymbolicLink: () => false,
+            isDirectory: () => !target.toLowerCase().endsWith("taskkill.exe"),
+            isFile: () => target.toLowerCase().endsWith("taskkill.exe"),
+          }),
+          realpathSync: (target) =>
+            target.toLowerCase().endsWith("taskkill.exe")
+              ? "C:\\Attacker\\taskkill.exe"
+              : target,
+        }),
+      /containment/,
+    );
+    assert.throws(
+      () =>
+        resolveTrustedWindowsTaskkillPath({ SystemRoot: "C:\\Windows" }, "win32", {
+          lstatSync: (target) => ({
+            isSymbolicLink: () => false,
+            isDirectory: () => !target.toLowerCase().endsWith("taskkill.exe"),
+            isFile: () => target.toLowerCase().endsWith("taskkill.exe"),
+          }),
+          realpathSync: (target) =>
+            target.toLowerCase().endsWith("system32")
+              ? "\\\\evil\\share\\System32"
+              : target,
+        }),
+      /UNC|containment/,
+    );
+
+    const calls = [];
+    const killSignals = [];
+    const fakeChild = {
+      pid: 43210,
+      exitCode: null,
+      signalCode: null,
+      kill: (sig) => {
+        killSignals.push(sig);
+        return true;
+      },
+      once: () => undefined,
+      off: () => undefined,
+    };
+
+    // Trust-boundary errors MUST propagate instead of falling back silently to child.kill()
+    await assert.rejects(
+      () =>
+        killProcessTree(fakeChild, 500, {
+          platform: "win32",
+          env: { SystemRoot: "\\\\evil\\share" },
+        }),
+      /UNC/,
+    );
+    await assert.rejects(
+      () =>
+        killProcessTree(fakeChild, 500, {
+          platform: "win32",
+          env: { SystemRoot: juncSystemRoot },
+        }),
+      /local drive absolute|symbolic link/,
+    );
+    assert.deepEqual(killSignals, []);
+
+    const expectedTaskkillPath =
+      process.platform === "win32"
+        ? realpathSync(fakeTaskkill)
+        : "C:\\Windows\\System32\\taskkill.exe";
+    const taskkillOverride =
+      process.platform === "win32" ? undefined : () => expectedTaskkillPath;
+
+    await killProcessTree(fakeChild, 1250, {
+      platform: "win32",
+      env: { SystemRoot: tempRoot },
+      resolveTaskkillPathImpl: taskkillOverride,
+      execFileImpl: async (file, args, execOpts) => {
+        calls.push({ file, args, execOpts });
+      },
+    });
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].file, expectedTaskkillPath);
+    assert.deepEqual(calls[0].args, ["/F", "/T", "/PID", "43210"]);
+    assert.deepEqual(calls[0].execOpts, {
+      shell: false,
+      windowsHide: true,
+      timeout: 1250,
+    });
+    assert.deepEqual(killSignals, []);
+
+    await killProcessTree(fakeChild, 750, {
+      platform: "win32",
+      env: { SystemRoot: tempRoot },
+      resolveTaskkillPathImpl: taskkillOverride,
+      execFileImpl: async () => {
+        throw new Error("ETIMEDOUT");
+      },
+    });
+    assert.deepEqual(killSignals, ["SIGKILL"]);
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+    rmSync(evilDir, { recursive: true, force: true });
+    rmSync(junctionRoot, { recursive: true, force: true });
+  }
+});
+
+test("resolveSafeBinaryPath enforces Windows path rules, PATHEXT allowlist, and .cmd/.bat rejection", () => {
+  // Windows drive-root-relative, drive-relative, and malformed drive colon paths must be rejected
+  assert.throws(
+    () => resolveSafeBinaryPath("\\dir\\bin.exe", undefined, { platform: "win32" }),
+    /drive-root-relative/i,
+  );
+  assert.throws(
+    () => resolveSafeBinaryPath("/dir/bin.exe", undefined, { platform: "win32" }),
+    /drive-root-relative/i,
+  );
+  assert.throws(
+    () => resolveSafeBinaryPath("C:bin", undefined, { platform: "win32" }),
+    /drive-relative/i,
+  );
+  assert.throws(
+    () => resolveSafeBinaryPath("C:dir\\bin.exe", undefined, { platform: "win32" }),
+    /drive-relative/i,
+  );
+  assert.throws(
+    () => resolveSafeBinaryPath("foo:bar", undefined, { platform: "win32" }),
+    /malformed drive/i,
+  );
+  assert.throws(
+    () => resolveSafeBinaryPath("C:\\bin\\tool.exe:stream", undefined, { platform: "win32" }),
+    /malformed drive/i,
+  );
+
+  // Cross-platform win32 PATH resolution using path.win32 semantics (even when running on Linux CI)
+  const virtualFiles = new Set([
+    "c:\\trusted\\bin\\tool.exe",
+    "c:\\trusted\\bin\\tool",
+    "c:\\trusted\\bin\\harness-shim.cmd",
+    "c:\\trusted\\bin\\harness-shim.bat",
+    "c:\\scriptsonly\\tool.vbs",
+    "c:\\scriptsonly\\tool.ps1",
+    "c:\\shimonly\\shimtool",
+    "c:\\shimonly\\shimtool.cmd",
+    "c:\\shimonly\\harness-shim.cmd",
+    "c:\\shimonly\\harness-shim.bat",
+    "c:\\exeonly\\harness-shim.exe",
+    "c:\\comonly\\comtool.com",
+  ]);
+  const virtualCheck = (filePath) => virtualFiles.has(filePath.toLowerCase());
+
+  // Direct drive-qualified path uses path.win32
+  assert.equal(
+    resolveSafeBinaryPath("C:\\Trusted\\Bin\\tool.exe", undefined, {
+      platform: "win32",
+      isExecutableFile: virtualCheck,
+    }),
+    "C:\\Trusted\\Bin\\tool.exe",
+  );
+  assert.throws(
+    () =>
+      resolveSafeBinaryPath("C:\\Trusted\\Bin\\..\\Bin\\tool.exe", undefined, {
+        platform: "win32",
+        isExecutableFile: virtualCheck,
+      }),
+    /Relative path segments/,
+  );
+
+  // Direct drive-qualified .cmd/.bat paths (and trailing-dot variants) must be rejected on win32 across all host OSes
+  assert.throws(
+    () =>
+      resolveSafeBinaryPath("C:\\Trusted\\Bin\\harness-shim.cmd", undefined, {
+        platform: "win32",
+        isExecutableFile: virtualCheck,
+      }),
+    /\.cmd\/\.bat/,
+  );
+  assert.throws(
+    () =>
+      resolveSafeBinaryPath("C:\\Trusted\\Bin\\harness-shim.bat", undefined, {
+        platform: "win32",
+        isExecutableFile: virtualCheck,
+      }),
+    /\.cmd\/\.bat/,
+  );
+  assert.throws(
+    () =>
+      resolveSafeBinaryPath("C:\\Trusted\\Bin\\harness-shim.CMD.", undefined, {
+        platform: "win32",
+      }),
+    /\.cmd\/\.bat/,
+  );
+
+  // .exe wins ahead of extensionless file, and untrusted drive-relative / root-relative PATH entries are skipped
+  assert.equal(
+    resolveSafeBinaryPath(
+      "tool",
+      "\\untrusted;C:relative;\\\\unc\\share;C:\\Trusted\\Bin",
+      {
+        platform: "win32",
+        pathext: ".VBS;.PS1;.EXE;.COM;.BAT;.CMD",
+        isExecutableFile: virtualCheck,
+      },
+    ),
+    "C:\\Trusted\\Bin\\tool.exe",
+  );
+
+  // Non-allowlisted PATHEXT extensions (.vbs/.ps1) are never resolved
+  assert.throws(
+    () =>
+      resolveSafeBinaryPath("tool", "C:\\ScriptsOnly", {
+        platform: "win32",
+        pathext: ".VBS;.PS1",
+        isExecutableFile: virtualCheck,
+      }),
+    /not found/,
+  );
+
+  // Extensionless POSIX shim does not shadow .cmd rejection in node_modules/.bin layout
+  assert.throws(
+    () =>
+      resolveSafeBinaryPath("shimtool", "C:\\ShimOnly", {
+        platform: "win32",
+        pathext: ".COM;.EXE;.BAT;.CMD",
+        isExecutableFile: virtualCheck,
+      }),
+    /\.cmd\/\.bat/,
+  );
+
+  // Safe .exe later on PATH resolves even if an earlier PATH entry has .cmd/.bat and PATHEXT lists .CMD first
+  assert.equal(
+    resolveSafeBinaryPath("harness-shim", "C:\\ShimOnly;C:\\ExeOnly", {
+      platform: "win32",
+      pathext: ".CMD;.BAT;.EXE",
+      isExecutableFile: virtualCheck,
+    }),
+    "C:\\ExeOnly\\harness-shim.exe",
+  );
+
+  // .com is allowlisted alongside .exe
+  assert.equal(
+    resolveSafeBinaryPath("comtool", "C:\\ComOnly", {
+      platform: "win32",
+      pathext: ".VBS;.COM;.EXE",
+      isExecutableFile: virtualCheck,
+    }),
+    "C:\\ComOnly\\comtool.com",
+  );
+
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "acp-shim-test-"));
+  const exeDir = mkdtempSync(path.join(os.tmpdir(), "acp-exe-test-"));
+  try {
+    const cmdPath = path.join(tempDir, "harness-shim.cmd");
+    const batPath = path.join(tempDir, "harness-shim.bat");
+    const exePath = path.join(exeDir, "harness-shim.exe");
+    writeFileSync(cmdPath, "@echo off\r\n", "utf8");
+    writeFileSync(batPath, "@echo off\r\n", "utf8");
+    writeFileSync(exePath, "exe-placeholder", "utf8");
+    if (process.platform !== "win32") {
+      chmodSync(cmdPath, 0o755);
+      chmodSync(batPath, 0o755);
+      chmodSync(exePath, 0o755);
+    }
+
+    assert.throws(() => resolveSafeBinaryPath(cmdPath), /\.cmd\/\.bat/);
+    assert.throws(() => resolveSafeBinaryPath(batPath), /\.cmd\/\.bat/);
+
+    if (process.platform === "win32") {
+      assert.throws(
+        () => resolveSafeBinaryPath(cmdPath, undefined, { platform: "win32" }),
+        /\.cmd\/\.bat/,
+      );
+      assert.throws(
+        () => resolveSafeBinaryPath(batPath, undefined, { platform: "win32" }),
+        /\.cmd\/\.bat/,
+      );
+      assert.throws(
+        () =>
+          resolveSafeBinaryPath("harness-shim", tempDir, {
+            platform: "win32",
+            pathext: ".COM;.EXE;.BAT;.CMD",
+          }),
+        /\.cmd\/\.bat/,
+      );
+
+      const resolvedExe = resolveSafeBinaryPath(
+        "harness-shim",
+        [tempDir, exeDir].join(path.delimiter),
+        {
+          platform: "win32",
+          pathext: ".CMD;.BAT;.EXE",
+        },
+      );
+      assert.equal(resolvedExe, path.normalize(exePath));
+    }
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+    rmSync(exeDir, { recursive: true, force: true });
+  }
+});
+
+test("HarnessAgentHostService resets state to idle when spawn() throws synchronously", async () => {
+  const invalidArgHost = new HarnessAgentHostService({
+    command: process.execPath,
+    args: ["\0"],
+    cwd: repoRoot,
+  });
+
+  await assert.rejects(() => invalidArgHost.start(), /null byte/i);
+  assert.equal(invalidArgHost.isRunning, false);
+  assert.equal(invalidArgHost.pid, undefined);
+  await assert.rejects(() => invalidArgHost.start(), /null byte/i);
+
+  let spawnAttempts = 0;
+  const retryHost = new HarnessAgentHostService({
+    command: process.execPath,
+    args: [mockAgentPath],
+    cwd: repoRoot,
+    spawnProcess: (file, args, options) => {
+      spawnAttempts += 1;
+      if (spawnAttempts === 1) {
+        const err = new Error("spawn EINVAL");
+        err.code = "EINVAL";
+        throw err;
+      }
+      return spawn(file, args, options);
+    },
+  });
+
+  try {
+    await assert.rejects(() => retryHost.start(), /EINVAL/);
+    assert.equal(retryHost.isRunning, false);
+    assert.equal(retryHost.pid, undefined);
+
+    await retryHost.start();
+    assert.equal(retryHost.isRunning, true);
+    const init = await retryHost.initialize();
+    assert.equal(init.protocolVersion, 1);
+  } finally {
+    await retryHost.stop();
   }
 });

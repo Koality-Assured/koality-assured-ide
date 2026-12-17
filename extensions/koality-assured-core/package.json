@@ -17,6 +17,17 @@
   "activationEvents": [
     "onStartupFinished"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Koality Harness ACP execution, state database overrides, and automated permission policies are restricted in untrusted workspaces.",
+      "restrictedConfigurations": [
+        "koality.harnessBinaryPath",
+        "koality.stateDbPath",
+        "koality.permissionMode"
+      ]
+    }
+  },
   "contributes": {
     "viewsContainers": {
       "activitybar": [
@@ -66,6 +77,10 @@
       {
         "command": "koality.refreshWorktrees",
         "title": "Koality: Refresh Worktrees & Claims"
+      },
+      {
+        "command": "koality.cancelTurn",
+        "title": "Koality: Cancel Active Agent Turn"
       }
     ],
     "configuration": {
@@ -74,11 +89,15 @@
         "koality.harnessBinaryPath": {
           "type": "string",
           "default": "koality-harness",
+          "scope": "application",
+          "restricted": true,
           "description": "Path or command name for the Koality Assured Harness ACP binary."
         },
         "koality.stateDbPath": {
           "type": "string",
           "default": "",
+          "scope": "application",
+          "restricted": true,
           "description": "Optional override path to the Koality Harness SQLite state database."
         },
         "koality.defaultModel": {
@@ -94,6 +113,8 @@
             "yolo"
           ],
           "default": "ask",
+          "scope": "application",
+          "restricted": true,
           "description": "Execution permission policy for agent tool invocations."
         }
       }
