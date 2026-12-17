@@ -1,3 +1,4 @@
+import type { BaselineSyncStatus, SpokeSyncResult } from "../spokes/spokeTypes.ts";
 import {
   TreeItemCollapsibleState,
   type Disposable,
@@ -8,12 +9,14 @@ import {
   type VscodeApi,
 } from "../vscodeApi.ts";
 
-export type BaselineSyncStatus = "in_sync" | "updates_available" | "diverged";
+export type { BaselineSyncStatus };
 
 export interface SpokeEntry {
   readonly id: string;
   readonly name: string;
   readonly path?: string;
+  readonly domain?: string;
+  readonly live?: boolean;
   readonly syncStatus: BaselineSyncStatus;
 }
 
@@ -32,6 +35,7 @@ export class SpokeHubViewProvider implements TreeDataProvider<SpokeEntry>, Dispo
 
   private readonly vscode: VscodeApi;
   private readonly emitter: EventEmitter<SpokeEntry | undefined | null | void>;
+  private readonly driftPreviews = new Map<string, SpokeSyncResult>();
   private spokes: SpokeEntry[];
   private activeSpokeId: string;
 
@@ -90,25 +94,68 @@ export class SpokeHubViewProvider implements TreeDataProvider<SpokeEntry>, Dispo
     return updated;
   }
 
+  setDriftPreview(spokeId: string, result: SpokeSyncResult): void {
+    this.driftPreviews.set(spokeId, result);
+    this.refresh();
+  }
+
+  getDriftPreview(spokeId: string): SpokeSyncResult | undefined {
+    return this.driftPreviews.get(spokeId);
+  }
+
+  clearDriftPreview(spokeId?: string): void {
+    if (spokeId === undefined) {
+      if (this.driftPreviews.size > 0) {
+        this.driftPreviews.clear();
+        this.refresh();
+      }
+      return;
+    }
+    if (this.driftPreviews.delete(spokeId)) {
+      this.refresh();
+    }
+  }
+
   refresh(): void {
     this.emitter.fire(undefined);
   }
 
   getTreeItem(element: SpokeEntry): TreeItem {
     const isActive = element.id === this.activeSpokeId;
+    const preview = this.driftPreviews.get(element.id);
     const collapsibleNone =
       this.vscode.TreeItemCollapsibleState?.None ?? TreeItemCollapsibleState.None;
     const item = new this.vscode.TreeItem(element.name, collapsibleNone);
     item.id = `spoke:${element.id}`;
-    item.description = isActive
+
+    const baseDescription = isActive
       ? `active · ${element.syncStatus}`
       : element.syncStatus;
-    item.tooltip = [
+    item.description = this.formatDescription(baseDescription, preview);
+
+    const tooltipLines: Array<string | undefined> = [
       `Spoke: ${element.name}`,
       `Status: ${isActive ? "active" : "inactive"}`,
       `Baseline: ${element.syncStatus}`,
+      element.domain ? `Domain: ${element.domain}` : undefined,
       element.path ? `Path: ${element.path}` : undefined,
-    ]
+    ];
+    if (preview) {
+      tooltipLines.push(
+        `Drift Ref: ${preview.ref}${preview.dryRun ? " (dry-run)" : ""}`,
+        preview.updates.length > 0
+          ? `Updates (${preview.updates.length}): ${preview.updates.join(", ")}`
+          : "Updates: none",
+        preview.skippedDomain.length > 0
+          ? `Skipped Domain (${preview.skippedDomain.length}): ${preview.skippedDomain.join(", ")}`
+          : undefined,
+        preview.warnings.length > 0
+          ? `Warnings (${preview.warnings.length}): ${preview.warnings.join("; ")}`
+          : undefined,
+        preview.error ? `Error: ${preview.error}` : undefined,
+      );
+    }
+    item.tooltip = tooltipLines
       .filter((line): line is string => Boolean(line))
       .join("\n");
     item.contextValue = isActive ? "spoke.active" : "spoke.inactive";
@@ -119,6 +166,33 @@ export class SpokeHubViewProvider implements TreeDataProvider<SpokeEntry>, Dispo
       arguments: [element.id],
     };
     return item;
+  }
+
+  private formatDescription(
+    baseDescription: string,
+    preview: SpokeSyncResult | undefined,
+  ): string {
+    if (!preview) {
+      return baseDescription;
+    }
+    const details: string[] = [];
+    if (preview.updates.length > 0) {
+      details.push(
+        `${preview.updates.length} update${preview.updates.length === 1 ? "" : "s"}`,
+      );
+    }
+    if (preview.warnings.length > 0) {
+      details.push(
+        `${preview.warnings.length} warning${preview.warnings.length === 1 ? "" : "s"}`,
+      );
+    }
+    if (preview.error) {
+      details.push("error");
+    }
+    if (details.length === 0) {
+      return baseDescription;
+    }
+    return `${baseDescription} (${details.join(", ")})`;
   }
 
   getChildren(element?: SpokeEntry): SpokeEntry[] {

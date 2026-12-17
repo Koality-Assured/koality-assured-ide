@@ -1,3 +1,4 @@
+import type { AreaClaim, WorktreeEntry } from "../spokes/spokeTypes.ts";
 import {
   TreeItemCollapsibleState,
   type Disposable,
@@ -8,19 +9,7 @@ import {
   type VscodeApi,
 } from "../vscodeApi.ts";
 
-export interface AreaClaim {
-  readonly area: string;
-  readonly owner: string;
-  readonly status?: string;
-}
-
-export interface WorktreeEntry {
-  readonly slug: string;
-  readonly branch: string;
-  readonly path: string;
-  readonly active?: boolean;
-  readonly claims: readonly AreaClaim[];
-}
+export type { AreaClaim, WorktreeEntry };
 
 export type WorktreeTreeNode =
   | {
@@ -70,11 +59,20 @@ export class WorktreeViewProvider implements TreeDataProvider<WorktreeTreeNode>,
 
     if (element.kind === "worktree") {
       const wt = element.worktree;
+      const staleCount = wt.claims.filter((claim) => claim.isStale).length;
       const state = wt.claims.length > 0 ? collapsibleExpanded : collapsibleNone;
       const item = new this.vscode.TreeItem(wt.slug, state);
       item.id = `worktree:${wt.slug}`;
       item.description = wt.active ? `${wt.branch} · active` : wt.branch;
-      item.tooltip = `Worktree: ${wt.slug}\nBranch: ${wt.branch}\nPath: ${wt.path}\nClaims: ${wt.claims.length}`;
+      item.tooltip = [
+        `Worktree: ${wt.slug}`,
+        `Branch: ${wt.branch}`,
+        `Path: ${wt.path}`,
+        `Claims: ${wt.claims.length}`,
+        staleCount > 0 ? `Stale claims: ${staleCount}` : undefined,
+      ]
+        .filter((line): line is string => Boolean(line))
+        .join("\n");
       item.contextValue = wt.active ? "worktree.active" : "worktree";
       item.iconPath = new this.vscode.ThemeIcon(wt.active ? "git-branch" : "folder-library");
       return item;
@@ -83,6 +81,28 @@ export class WorktreeViewProvider implements TreeDataProvider<WorktreeTreeNode>,
     const claim = element.claim;
     const item = new this.vscode.TreeItem(claim.area, collapsibleNone);
     item.id = `claim:${element.worktreeSlug}:${claim.area}`;
+    if (claim.isStale) {
+      item.description =
+        claim.status && claim.status !== "stale"
+          ? `${claim.owner} · STALE (${claim.status})`
+          : `${claim.owner} · STALE`;
+      item.tooltip = [
+        `Area: ${claim.area}`,
+        `Owner: ${claim.owner}`,
+        `Worktree: ${element.worktreeSlug}`,
+        "Status: stale",
+        claim.staleReason ? `Stale reason: ${claim.staleReason}` : undefined,
+      ]
+        .filter((line): line is string => Boolean(line))
+        .join("\n");
+      item.contextValue = "claim.stale";
+      item.iconPath = new this.vscode.ThemeIcon(
+        "warning",
+        new this.vscode.ThemeColor("list.warningForeground"),
+      );
+      return item;
+    }
+
     item.description = claim.status ? `${claim.owner} · ${claim.status}` : claim.owner;
     item.tooltip = `Area: ${claim.area}\nOwner: ${claim.owner}\nWorktree: ${element.worktreeSlug}`;
     item.contextValue = "claim";
