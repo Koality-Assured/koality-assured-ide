@@ -13,7 +13,7 @@
     "url": "https://github.com/Koality-Assured/koality-assured-ide/issues"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.18.0"
   },
   "type": "module",
   "scripts": {

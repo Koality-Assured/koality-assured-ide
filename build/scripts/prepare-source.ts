@@ -287,14 +287,21 @@ export function prepareSource(options: PrepareOptions): void {
     return;
   }
 
+  if (options.checkOnly) {
+    const gitDir = path.join(options.targetDir, ".git");
+    if (!existsSync(gitDir)) {
+      throw new Error(`--check-only specified, but no git repository found at ${options.targetDir}`);
+    }
+    applyPatches(options, patches);
+    console.log("[prepare-source] Done.");
+    return;
+  }
+
   ensureUpstreamCheckout(options);
   applyPatches(options, patches);
-
-  if (!options.checkOnly) {
-    overlayBrandingAssets(options);
-    buildBuiltinExtension(options.repoRoot);
-    overlayBuiltinExtensions(options);
-  }
+  overlayBrandingAssets(options);
+  buildBuiltinExtension(options.repoRoot);
+  overlayBuiltinExtensions(options);
   console.log("[prepare-source] Done.");
 }
 

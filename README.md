@@ -12,7 +12,7 @@
 
 [![CI](https://github.com/Koality-Assured/koality-assured-ide/actions/workflows/ci.yml/badge.svg)](https://github.com/Koality-Assured/koality-assured-ide/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Node.js 20+](https://img.shields.io/badge/node-20+-green.svg)](https://nodejs.org/)
+[![Node.js 22+](https://img.shields.io/badge/node-22+-green.svg)](https://nodejs.org/)
 [![TypeScript 5.x](https://img.shields.io/badge/typescript-5.x-blue.svg)](https://www.typescriptlang.org/)
 [![Domain: IDE](https://img.shields.io/badge/domain-ide-blueviolet.svg)](#architecture)
 [![Conventional Commits](https://img.shields.io/badge/Conventional%20Commits-1.0.0-yellow.svg)](https://conventionalcommits.org)
@@ -32,7 +32,7 @@ Rather than maintaining a monolithic fork of `microsoft/vscode`, this repository
 - **Upstream Base:** Pinned `Code-OSS` stable release tags (no unpinned `main` tracking).
 - **Zero Telemetry:** `product.json` sets `"enableTelemetry": false` and strips proprietary telemetry endpoints; differential patches replace `ITelemetryService` with a no-op implementation.
 - **Open VSX Registry:** Extension discovery and installation route exclusively to the Eclipse Foundation's [Open VSX Registry](https://open-vsx.org/vscode/gallery).
-- **Decoupled Agent Control Plane:** Agent execution, Git worktree isolation, SQLite session storage, and OS Keyring secret injection live in the external Harness daemon (`harness-cli` / ACP v1), keeping core `Code-OSS` patches minimal.
+- **Decoupled Agent Control Plane:** Agent execution, Git worktree isolation, SQLite session storage, and OS Keyring secret injection live in the external Harness daemon (`koality-harness` by default via `koality.harnessBinaryPath`, or `harness-cli` / `harness` when configured over ACP v1), keeping core `Code-OSS` patches minimal.
 - **Built-in Core Extension (`extensions/koality-assured-core/`):** Wires the Agent Chat & REPL webview, Spoke Hub and Worktree tree views, context fuel gauge status bar, ACP v1 stdio host bridge (`src/acp/`), and read-only SQLite WAL session sync + deterministic compaction (`src/sync/`).
 
 ## Repository Structure
@@ -83,6 +83,13 @@ koality-assured-ide/
 
 ## Quickstart
 
+### Prerequisites
+
+- **Node.js `>=22.18.0`** (required for unflagged TypeScript execution and `node:sqlite`, aligned with CI on Node 22)
+- **Git**
+
+### 1. Verify and Prepare Upstream Source
+
 ```bash
 git clone https://github.com/Koality-Assured/koality-assured-ide.git
 cd koality-assured-ide
@@ -93,9 +100,40 @@ npm run typecheck
 npm run build:ext
 npm test
 
-# Fetch pinned Code-OSS tag, apply patches, and overlay product.json + icons
+# Fetch pinned Code-OSS tag, apply patches, overlay product.json + icons, and build/overlay koality-assured-core
 npm run prepare-source
 ```
+
+### 2. Build and Launch `.upstream/vscode`
+
+After `npm run prepare-source` finishes preparing `.upstream/vscode`, install upstream dependencies, compile `Code-OSS`, and launch the workbench:
+
+```bash
+cd .upstream/vscode
+npm ci
+npm run compile
+```
+
+Launch the compiled IDE from `.upstream/vscode`:
+
+- **Linux / macOS:** `./scripts/code.sh`
+- **Windows:** `.\scripts\code.bat`
+
+### 3. Connect the External Harness Daemon
+
+By default, `extensions/koality-assured-core` spawns `koality-harness acp` (`DEFAULT_ACP_BINARY = "koality-harness"`) and reads session state from `~/.harness/state.db` (or the `HARNESS_STATE_DB` environment variable).
+
+If your Harness installation uses a different binary name (for example `harness-cli` or `harness`), a custom binary path, or a non-default database location, configure these **User (Application)** settings in VS Code (workspace-level overrides are blocked for security):
+
+```json
+{
+  "koality.harnessBinaryPath": "koality-harness",
+  "koality.stateDbPath": ""
+}
+```
+
+- **`koality.harnessBinaryPath`**: Binary name on `PATH` or absolute executable path for the ACP v1 stdio daemon (for example `"koality-harness"`, `"harness-cli"`, or `"harness"`).
+- **`koality.stateDbPath`**: Optional override path to the Harness SQLite `state.db` file used by the read-only WAL session sync service.
 
 ## Security & Telemetry
 
