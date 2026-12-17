@@ -23,7 +23,9 @@ import type {
   AcpInitializeResult,
   AcpMcpServerDescriptor,
   AcpPermissionDecision,
+  AcpPermissionOption,
   AcpPermissionRequestParams,
+  AcpPermissionToolCallSummary,
   AcpPermissionResponseResult,
   AcpPromptBlock,
   AcpSessionCloseResult,
@@ -123,12 +125,38 @@ interface PendingRequest {
   readonly timer?: ReturnType<typeof setTimeout>;
 }
 
+function normalizePermissionOptions(
+  rawOptions: unknown,
+): readonly AcpPermissionOption[] {
+  if (!Array.isArray(rawOptions)) {
+    return [];
+  }
+  const normalized: AcpPermissionOption[] = [];
+  for (const entry of rawOptions) {
+    if (!isPlainObject(entry)) {
+      continue;
+    }
+    if (typeof entry.optionId !== "string" || entry.optionId.trim().length === 0) {
+      continue;
+    }
+    const kind = typeof entry.kind === "string" ? entry.kind : undefined;
+    const name = typeof entry.name === "string" ? entry.name : undefined;
+    normalized.push({
+      optionId: entry.optionId,
+      ...(kind !== undefined ? { kind } : {}),
+      ...(name !== undefined ? { name } : {}),
+    });
+  }
+  return normalized;
+}
+
 function buildPermissionResponseResult(
   params: AcpPermissionRequestParams,
   decision: AcpPermissionDecision,
 ): AcpPermissionResponseResult {
+  const options = normalizePermissionOptions(params.options);
   if (decision === "deny") {
-    const rejectOption = params.options?.find(
+    const rejectOption = options.find(
       (opt) => opt.kind === "reject_once" || opt.optionId === "deny",
     );
     return rejectOption
@@ -139,7 +167,7 @@ function buildPermissionResponseResult(
       : { decision, outcome: { outcome: "cancelled" } };
   }
 
-  const matched = params.options?.find(
+  const matched = options.find(
     (opt) => opt.kind === decision || opt.optionId === decision,
   );
   return {
@@ -477,12 +505,13 @@ export class HarnessAgentHostService {
   }
 
   async stop(): Promise<void> {
-    if (this.stopPromise) {
+    if (this.state === "stopping" && this.stopPromise !== undefined) {
       return this.stopPromise;
     }
     if (this.state === "idle" || this.child === undefined) {
       this.rejectAllPending(new Error("HarnessAgentHostService stopped"));
       this.state = "idle";
+      this.stopPromise = undefined;
       return;
     }
 
@@ -546,6 +575,7 @@ export class HarnessAgentHostService {
     this.activeSessionIds.clear();
     this.pendingPermissionCount = 0;
     this.state = "idle";
+    this.stopPromise = undefined;
   }
 
   private waitForExit(
@@ -668,7 +698,12 @@ export class HarnessAgentHostService {
         new Error("Cannot write JSON-RPC message: agent stdin is not writable"),
       );
     }
-    const frame = encodeJsonRpcMessage(message);
+    let frame: string;
+    try {
+      frame = encodeJsonRpcMessage(message);
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
     return new Promise<void>((resolve, reject) => {
       stdin.write(frame, "utf8", (err) => {
         if (err) {
@@ -801,7 +836,41 @@ export class HarnessAgentHostService {
       return;
     }
 
-    const params = rawParams as unknown as AcpPermissionRequestParams;
+    const normalizedToolCall: AcpPermissionToolCallSummary | undefined = isPlainObject(
+      rawParams.toolCall,
+    )
+      ? {
+          toolCallId:
+            typeof rawParams.toolCall.toolCallId === "string"
+              ? rawParams.toolCall.toolCallId
+              : "",
+          ...(typeof rawParams.toolCall.title === "string"
+            ? { title: rawParams.toolCall.title }
+            : {}),
+          ...(typeof rawParams.toolCall.name === "string"
+            ? { name: rawParams.toolCall.name }
+            : {}),
+          ...(typeof rawParams.toolCall.kind === "string"
+            ? { kind: rawParams.toolCall.kind }
+            : {}),
+          ...(rawParams.toolCall.rawInput !== undefined
+            ? { rawInput: rawParams.toolCall.rawInput }
+            : {}),
+        }
+      : undefined;
+
+    const params: AcpPermissionRequestParams = {
+      sessionId: rawParams.sessionId,
+      ...(normalizedToolCall !== undefined ? { toolCall: normalizedToolCall } : {}),
+      ...(typeof rawParams.toolCallId === "string"
+        ? { toolCallId: rawParams.toolCallId }
+        : {}),
+      ...(typeof rawParams.name === "string" ? { name: rawParams.name } : {}),
+      ...(typeof rawParams.title === "string" ? { title: rawParams.title } : {}),
+      ...(rawParams.rawInput !== undefined ? { rawInput: rawParams.rawInput } : {}),
+      options: normalizePermissionOptions(rawParams.options),
+    };
+
     if (this.pendingPermissionCount >= this.maxConcurrentPermissionRequests) {
       this.sendResponse(
         request.id,
@@ -810,6 +879,7 @@ export class HarnessAgentHostService {
       return;
     }
 
+    const targetChild = this.child;
     this.pendingPermissionCount += 1;
     let responded = false;
     const respondOnce = (decision: AcpPermissionDecision): void => {
@@ -817,6 +887,9 @@ export class HarnessAgentHostService {
         return;
       }
       responded = true;
+      if (!this.isRunning || this.child !== targetChild) {
+        return;
+      }
       this.pendingPermissionCount = Math.max(0, this.pendingPermissionCount - 1);
       const safeDecision: AcpPermissionDecision = isValidPermissionDecision(
         decision,

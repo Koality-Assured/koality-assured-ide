@@ -16,7 +16,10 @@ import type { SpokeSyncResult, WorktreeDiscoveryResult } from "./spokes/spokeTyp
 import { WorktreeDiscoveryService } from "./spokes/worktreeDiscoveryService.ts";
 import { HarnessStatusBarController } from "./statusBar.ts";
 import { CompactionService } from "./sync/compactionService.ts";
-import { SessionStoreSyncService } from "./sync/sessionStoreSyncService.ts";
+import {
+  resolveStateDbPath,
+  SessionStoreSyncService,
+} from "./sync/sessionStoreSyncService.ts";
 import type {
   CompactionCheckpoint,
   HarnessMessage,
@@ -149,13 +152,47 @@ export function readTrustedApplicationConfigString(
   );
 }
 
+export interface ResolvePermissionDecisionOptions {
+  readonly trustedRoots?: readonly string[];
+  readonly acpCwd?: string;
+}
+
 export async function resolvePermissionDecision(
   vscode: VscodeApi,
   permissionMode: string,
-  params: AcpPermissionRequestParams
+  params: AcpPermissionRequestParams,
+  options: ResolvePermissionDecisionOptions = {}
 ): Promise<AcpPermissionDecision> {
   const workspaceTrusted = vscode.workspace?.isTrusted === true;
-  const classified = classifyPermissionToolCall(params);
+  const trustedRoots: string[] = [];
+  if (workspaceTrusted) {
+    for (const folder of vscode.workspace?.workspaceFolders ?? []) {
+      const fsPath = normalizeNonEmptyString(folder?.uri?.fsPath);
+      if (fsPath) {
+        trustedRoots.push(fsPath);
+      }
+    }
+    for (const root of options.trustedRoots ?? []) {
+      const normalized = normalizeNonEmptyString(root);
+      if (normalized) {
+        trustedRoots.push(normalized);
+      }
+    }
+    const explicitCwd = normalizeNonEmptyString(options.acpCwd);
+    if (explicitCwd) {
+      trustedRoots.push(explicitCwd);
+    }
+  }
+
+  const classified = classifyPermissionToolCall(
+    params,
+    workspaceTrusted
+      ? {
+          trustedRoots,
+          acpCwd: normalizeNonEmptyString(options.acpCwd),
+        }
+      : undefined
+  );
 
   if (workspaceTrusted && permissionMode === "yolo") {
     return "allow_session";
@@ -173,7 +210,9 @@ export async function resolvePermissionDecision(
     const kindLabel =
       classified.verifiedKind !== "unknown"
         ? classified.verifiedKind
-        : classified.reportedKind;
+        : classified.reportedKind && classified.reportedKind !== "unknown"
+          ? `unverified:${classified.reportedKind}`
+          : "unknown";
     const rawInputPart = classified.rawInputSummary
       ? ` args=${classified.rawInputSummary}`
       : "";
@@ -280,7 +319,7 @@ export async function activate(
   };
 
   const initialConfig = readRuntimeConfig();
-  let currentStateDbPath = initialConfig.stateDbPath;
+  let configuredStateDbPath = initialConfig.stateDbPath;
   let currentAcpBinary = initialConfig.acpBinary;
   let currentDefaultModel = initialConfig.defaultModel;
   let currentPermissionMode = initialConfig.permissionMode;
@@ -294,9 +333,10 @@ export async function activate(
   const sessionSync = trackDisposable(
     context,
     new SessionStoreSyncService({
-      dbPath: currentStateDbPath,
+      dbPath: configuredStateDbPath,
     })
   );
+  let currentStateDbPath = sessionSync.getDbPath();
   const compactionService = new CompactionService();
   const enableSpokeDiscovery = options.enableSpokeDiscovery ?? true;
   const resolveWorkspaceRoot = (): string =>
@@ -563,6 +603,43 @@ export async function activate(
     activeCleanupPromises.push(hostToStop.stop().catch(() => undefined));
   };
 
+  const closeAcpSessionIfSupported = async (
+    host: HarnessAgentHostService | undefined,
+    sessionId: string | undefined
+  ): Promise<void> => {
+    if (
+      !sessionId ||
+      !host?.isRunning ||
+      !isPlainObject(agentCapabilities?.sessionCapabilities?.close)
+    ) {
+      return;
+    }
+    try {
+      await host.closeSession(sessionId);
+    } catch {
+      // Session may exist only in local store or already be closed on ACP host.
+    }
+  };
+
+  const collectExplicitTrustedRoots = (): readonly string[] => {
+    const roots: string[] = [];
+    for (const folder of vscode.workspace?.workspaceFolders ?? []) {
+      const fsPath = normalizeNonEmptyString(folder?.uri?.fsPath);
+      if (fsPath) {
+        roots.push(fsPath);
+      }
+    }
+    const explicitWorkspaceRoot = normalizeNonEmptyString(options.workspaceRoot);
+    if (explicitWorkspaceRoot) {
+      roots.push(explicitWorkspaceRoot);
+    }
+    const explicitAcpCwd = normalizeNonEmptyString(options.acpCwd);
+    if (explicitAcpCwd) {
+      roots.push(explicitAcpCwd);
+    }
+    return roots;
+  };
+
   const ensureAgentHost = async (): Promise<HarnessAgentHostService> => {
     if (disposed) {
       throw new Error("Koality core extension has been deactivated");
@@ -580,13 +657,28 @@ export async function activate(
     }
 
     const startPromise = (async () => {
+      const effectiveStateDbPath = enableSessionSync
+        ? sessionSync.getDbPath()
+        : currentStateDbPath;
       const host = new HarnessAgentHostService({
         command: currentAcpBinary,
         args: resolvedAcpArgs,
         cwd: resolvedAcpCwd,
-        env: currentStateDbPath ? { HARNESS_STATE_DB: sessionSync.getDbPath() } : undefined,
-        onPermissionRequest: (params) =>
-          resolvePermissionDecision(vscode, currentPermissionMode, params),
+        env: configuredStateDbPath ? { HARNESS_STATE_DB: effectiveStateDbPath } : undefined,
+        onPermissionRequest: (params) => {
+          if (
+            disposed ||
+            activeTurn === undefined ||
+            acpSessionId === undefined ||
+            params.sessionId !== acpSessionId
+          ) {
+            return "deny";
+          }
+          return resolvePermissionDecision(vscode, currentPermissionMode, params, {
+            trustedRoots: collectExplicitTrustedRoots(),
+            acpCwd: normalizeNonEmptyString(options.acpCwd),
+          });
+        },
       });
 
       startingHost = host;
@@ -880,9 +972,11 @@ export async function activate(
     currentPermissionMode = next.permissionMode;
 
     const binaryChanged = next.acpBinary !== currentAcpBinary;
-    const dbPathChanged = next.stateDbPath !== currentStateDbPath;
+    const nextResolvedStateDbPath = resolveStateDbPath(next.stateDbPath);
+    const dbPathChanged = nextResolvedStateDbPath !== currentStateDbPath;
+    configuredStateDbPath = next.stateDbPath;
     currentAcpBinary = next.acpBinary;
-    currentStateDbPath = next.stateDbPath;
+    currentStateDbPath = nextResolvedStateDbPath;
     if (binaryChanged) {
       spokeManager = buildSpokeManager(currentAcpBinary);
       worktreeDiscovery = buildWorktreeDiscovery(currentAcpBinary);
@@ -896,7 +990,8 @@ export async function activate(
       if (dbPathChanged) {
         changedKeys.push("stateDbPath");
       }
-      if (agentHost?.isRunning) {
+      const activeOrStartingHost = agentHost?.isRunning ? agentHost : startingHost;
+      if (activeOrStartingHost) {
         void vscode.window
           .showInformationMessage(
             `Koality configuration updated (${changedKeys.join(", ")}). Restart the ACP host or reload the window to apply.`,
@@ -908,7 +1003,7 @@ export async function activate(
               return;
             }
             if (choice === "Restart Host") {
-              stopHostGracefully(agentHost);
+              stopHostGracefully(agentHost ?? startingHost ?? activeOrStartingHost);
             } else if (choice === "Reload Window") {
               void vscode.commands.executeCommand("workbench.action.reloadWindow");
             }
@@ -1312,7 +1407,7 @@ export async function activate(
         const checkpoint = compactionService.createCheckpoint(
           session,
           sourceMessages,
-          { afterOrder }
+          { afterOrder, previousSummary: previousCheckpoint?.summary }
         );
         compactionCheckpoints.set(session.id, checkpoint);
         if (isInMemory) {
@@ -1409,6 +1504,7 @@ export async function activate(
         activeAssistantTurnBuffer = "";
         activeAssistantTurnTruncated = false;
         chatViewProvider.clearStream();
+        const previousAcpSessionId = acpSessionId;
         acpSessionId = undefined;
 
         const dbSession = sessionSync.getSession(chosenId);
@@ -1422,6 +1518,9 @@ export async function activate(
         }
 
         if (agentHost?.isRunning) {
+          if (previousAcpSessionId && previousAcpSessionId !== chosenId) {
+            await closeAcpSessionIfSupported(agentHost, previousAcpSessionId);
+          }
           if (agentCapabilities?.loadSession === true) {
             acpSessionId = chosenId;
             replayingLoadSessionId = chosenId;
@@ -1463,18 +1562,28 @@ export async function activate(
         chatViewProvider.replaceMessages([]);
         statusBar.updateContextUsage(0, contextLimitTokens);
         sessionSync.setActiveSessionId(null);
+        const previousAcpSessionId = acpSessionId;
         acpSessionId = undefined;
 
         if (agentHost?.isRunning) {
-          const created = await agentHost.newSession(
-            resolvedAcpCwd,
-            [],
-            currentDefaultModel ? { model: currentDefaultModel } : undefined
-          );
-          acpSessionId = created.sessionId;
-          sessionSync.setActiveSessionId(acpSessionId);
-          chatViewProvider.postMilestone(`Started new ACP session ${acpSessionId}.`);
-          return acpSessionId;
+          if (previousAcpSessionId) {
+            await closeAcpSessionIfSupported(agentHost, previousAcpSessionId);
+          }
+          try {
+            const created = await agentHost.newSession(
+              resolvedAcpCwd,
+              [],
+              currentDefaultModel ? { model: currentDefaultModel } : undefined
+            );
+            acpSessionId = created.sessionId;
+            sessionSync.setActiveSessionId(acpSessionId);
+            chatViewProvider.postMilestone(`Started new ACP session ${acpSessionId}.`);
+            return acpSessionId;
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            chatViewProvider.postMilestone(`Failed to start new ACP session: ${detail}`);
+            return null;
+          }
         }
 
         chatViewProvider.postMilestone("Started new chat session.");
@@ -1506,16 +1615,7 @@ export async function activate(
           return false;
         }
 
-        if (
-          agentHost?.isRunning &&
-          agentCapabilities?.sessionCapabilities?.close !== undefined
-        ) {
-          try {
-            await agentHost.closeSession(targetId);
-          } catch {
-            // Session may exist only in local store or already be closed on ACP host.
-          }
-        }
+        await closeAcpSessionIfSupported(agentHost, targetId);
 
         compactionCheckpoints.delete(targetId);
         inMemoryCompactedBaseOrder.delete(targetId);
@@ -1566,6 +1666,7 @@ export async function activate(
     getCompactionCheckpoint: (sessionId: string) => compactionCheckpoints.get(sessionId),
     setActiveSessionId: (sessionId: string | null) => {
       if (sessionId === null) {
+        const previousAcpSessionId = acpSessionId;
         sessionSync.setActiveSessionId(null);
         acpSessionId = undefined;
         activeAssistantTurnBuffer = "";
@@ -1573,10 +1674,15 @@ export async function activate(
         chatViewProvider.clearStream();
         chatViewProvider.replaceMessages([]);
         statusBar.updateContextUsage(0, contextLimitTokens);
+        if (previousAcpSessionId) {
+          void closeAcpSessionIfSupported(agentHost, previousAcpSessionId);
+        }
         return;
       }
       if (acpSessionId && acpSessionId !== sessionId) {
+        const previousAcpSessionId = acpSessionId;
         acpSessionId = undefined;
+        void closeAcpSessionIfSupported(agentHost, previousAcpSessionId);
       }
       sessionSync.setActiveSessionId(sessionId);
       if (sessionSync.getSession(sessionId)) {

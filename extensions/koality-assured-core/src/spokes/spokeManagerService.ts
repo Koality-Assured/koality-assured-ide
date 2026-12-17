@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { buildScrubbedEnv, resolveSafeBinaryPath } from "../acp/processTree.ts";
+import { buildScrubbedEnv, isUncPath, resolveSafeBinaryPath } from "../acp/processTree.ts";
 import type {
   BaselineSyncStatus,
   HarnessListResponse,
@@ -424,7 +424,14 @@ async function readOptionalUtf8File(filePath: string): Promise<string | undefine
 export async function loadSpokeCatalogSnapshot(
   spokePath: string,
 ): Promise<SpokeCatalogSnapshot> {
-  const routingDir = path.join(spokePath, "routing");
+  if (typeof spokePath !== "string" || spokePath.trim().length === 0) {
+    throw new Error("Spoke path must be a non-empty string");
+  }
+  const trimmedPath = spokePath.trim();
+  if (isUncPath(trimmedPath)) {
+    throw new Error(`Remote UNC spoke paths are not allowed: ${spokePath}`);
+  }
+  const routingDir = path.join(trimmedPath, "routing");
   const [areasText, skillText, agentText] = await Promise.all([
     readOptionalUtf8File(path.join(routingDir, "areas.yaml")),
     readOptionalUtf8File(path.join(routingDir, "skill-dispatch.md")),
@@ -643,6 +650,9 @@ export class SpokeManagerService {
     args: readonly string[],
     options?: { readonly allowNonZeroJson?: boolean },
   ): Promise<unknown> {
+    if (typeof this.cwd === "string" && isUncPath(this.cwd.trim())) {
+      throw new Error(`Remote UNC cwd paths are not allowed: ${this.cwd}`);
+    }
     const resolvedBin = resolveSafeBinaryPath(this.binaryPath, this.pathEnv);
     const scrubbedEnv = buildScrubbedEnv(this.env, this.allowedEnvKeys);
     const fullArgs = [...this.argsPrefix, ...args];

@@ -4,7 +4,7 @@ import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
-import { buildScrubbedEnv, resolveSafeBinaryPath } from "../acp/processTree.ts";
+import { buildScrubbedEnv, isUncPath, resolveSafeBinaryPath } from "../acp/processTree.ts";
 import { DEFAULT_SPOKE_CLI_TIMEOUT_MS } from "./spokeManagerService.ts";
 import type {
   AreaClaim,
@@ -78,7 +78,11 @@ function parseAreasField(raw: Record<string, unknown>): readonly string[] {
 }
 
 function canonicalizeForCompare(targetPath: string): string {
-  let resolved = path.resolve(targetPath);
+  const trimmed = targetPath.trim();
+  if (trimmed.length === 0 || isUncPath(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  let resolved = path.resolve(trimmed);
   try {
     resolved = realpathSync(resolved);
   } catch {
@@ -178,10 +182,13 @@ function mapClaimEntry(
   const harnessId = asString(raw.harness_id, "current");
 
   const explicitExists = asBoolean(raw.exists_on_disk);
+  const trimmedHarnessPath = harnessPath.trim();
   const existsOnDisk =
     explicitExists !== undefined
       ? explicitExists
-      : harnessPath.length > 0 && existsSync(harnessPath);
+      : trimmedHarnessPath.length > 0 &&
+        !isUncPath(trimmedHarnessPath) &&
+        existsSync(trimmedHarnessPath);
 
   let ageHours = asNumber(raw.age_hours) ?? 0;
   let ageHuman = asString(raw.age_human, "-");
@@ -309,7 +316,14 @@ export class WorktreeDiscoveryService {
   }
 
   async discover(workspaceRoot: string): Promise<WorktreeDiscoveryResult> {
-    const resolvedRoot = path.resolve(workspaceRoot);
+    if (typeof workspaceRoot !== "string" || workspaceRoot.trim().length === 0) {
+      throw new Error("Workspace root must be a non-empty path");
+    }
+    const trimmedRoot = workspaceRoot.trim();
+    if (isUncPath(trimmedRoot)) {
+      throw new Error(`Remote UNC workspace paths are not allowed: ${workspaceRoot}`);
+    }
+    const resolvedRoot = path.resolve(trimmedRoot);
     const warnings: string[] = [];
 
     const gitInspection = await this.discoverGitWorktrees(resolvedRoot);
@@ -421,7 +435,7 @@ export class WorktreeDiscoveryService {
     readonly worktrees: readonly ParsedGitWorktree[];
     readonly gitCommonDir?: string;
   }> {
-    if (!existsSync(workspaceRoot)) {
+    if (isUncPath(workspaceRoot) || !existsSync(workspaceRoot)) {
       return { isGitRepo: false, worktrees: [] };
     }
 
@@ -479,10 +493,11 @@ export class WorktreeDiscoveryService {
         },
       );
       const raw = stdout.trim();
-      if (raw.length === 0) {
+      if (raw.length === 0 || isUncPath(raw)) {
         return undefined;
       }
-      return path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(workspaceRoot, raw);
+      const resolved = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(workspaceRoot, raw);
+      return isUncPath(resolved) ? undefined : resolved;
     } catch {
       return undefined;
     }
@@ -562,6 +577,9 @@ export class WorktreeDiscoveryService {
     const claimDirs: string[] = [];
     const seenDirs = new Set<string>();
     const addClaimDir = (dirPath: string): void => {
+      if (isUncPath(dirPath)) {
+        return;
+      }
       const key = canonicalizeForCompare(dirPath);
       if (!seenDirs.has(key)) {
         seenDirs.add(key);
@@ -569,13 +587,13 @@ export class WorktreeDiscoveryService {
       }
     };
 
-    if (gitCommonDir) {
+    if (gitCommonDir && !isUncPath(gitCommonDir)) {
       addClaimDir(path.join(gitCommonDir, "worktree-claims"));
     }
     addClaimDir(path.join(workspaceRoot, ".git", "worktree-claims"));
 
     for (const dir of claimDirs) {
-      if (!existsSync(dir)) {
+      if (isUncPath(dir) || !existsSync(dir)) {
         continue;
       }
       let entries: string[];
@@ -615,6 +633,9 @@ export class WorktreeDiscoveryService {
     const claimManifestPaths: string[] = [];
     const seenManifests = new Set<string>();
     const addManifest = (filePath: string): void => {
+      if (isUncPath(filePath)) {
+        return;
+      }
       const key = canonicalizeForCompare(filePath);
       if (!seenManifests.has(key)) {
         seenManifests.add(key);
@@ -623,12 +644,12 @@ export class WorktreeDiscoveryService {
     };
 
     addManifest(path.join(workspaceRoot, ".harness-claims.json"));
-    if (primaryWorktreePath) {
+    if (primaryWorktreePath && !isUncPath(primaryWorktreePath)) {
       addManifest(path.join(primaryWorktreePath, ".harness-claims.json"));
     }
 
     for (const manifestPath of claimManifestPaths) {
-      if (!existsSync(manifestPath)) {
+      if (isUncPath(manifestPath) || !existsSync(manifestPath)) {
         continue;
       }
       try {

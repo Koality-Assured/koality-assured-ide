@@ -65,6 +65,7 @@ export interface CompactionSummaryOptions {
   readonly maxExcerptChars?: number;
   readonly includeToolBoundaries?: boolean;
   readonly afterOrder?: number;
+  readonly previousSummary?: string;
 }
 
 export interface CompactionSplit {

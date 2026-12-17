@@ -723,7 +723,9 @@ test("SessionStoreSyncService enforces message row, content, and provider_data b
   });
 
   service.start();
-  const messages = service.getMessages("sess-bounds");
+  assert.equal(service.listSessions(Infinity).length, 1);
+  assert.equal(service.listSessions(Number.NaN).length, 1);
+  const messages = service.getMessages("sess-bounds", undefined, Infinity);
   assert.deepEqual(
     messages.map((m) => m.messageOrder),
     [7, 8, 9, 10]
@@ -827,8 +829,14 @@ test("CompactionService honors afterOrder to skip previously compacted message o
   const second = compaction.createCheckpoint(session, extended, {
     keepLastMessages: 4,
     afterOrder: first.compactedUpToOrder,
+    previousSummary: first.summary,
   });
   assert.equal(second.compactedMessageCount, 2);
   assert.equal(second.compactedUpToOrder, 6);
   assert.equal(compaction.verifyCheckpointDigest(second, ["m-5", "m-6"]), true);
+  assert.match(second.summary, /## Prior Compacted Summary/);
+  assert.ok(second.summary.includes("msg 1"));
+  assert.ok(second.summary.includes("msg 4"));
+  assert.ok(second.summary.includes("msg 5"));
+  assert.ok(second.summary.includes("msg 6"));
 });

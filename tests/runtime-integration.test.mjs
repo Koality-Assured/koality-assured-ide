@@ -823,7 +823,7 @@ test("Runtime retains agentCapabilities, forwards koality.defaultModel, and hand
     `
 import { createInterface } from "node:readline";
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", (line) => {
+rl.on("line", async (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (msg.method === "initialize") {
@@ -1272,5 +1272,277 @@ test("Runtime wires WorktreeDiscoveryService and SpokeManagerService across git,
   assert.deepEqual(nonGitExt.worktreeViewProvider.getWorktrees(), []);
   assert.match(nonGitExt.statusBar.worktreeItem.text, /no-git/);
 
+  await deactivate();
+});
+
+test("Nadia-03/Nadia-06: Runtime gates inactive/wrong-session permissions, closes superseded sessions, handles newSession errors, and checks startingHost on config change", async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "koality-rt-nadia-"));
+  const agentPath = path.join(tmpDir, "nadia-agent.mjs");
+  writeFileSync(
+    agentPath,
+    `
+import { createInterface } from "node:readline";
+const closedSessions = [];
+let lastIdlePermDecision = null;
+let sessionSeq = 0;
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === undefined) {
+    if (msg.id === "perm-idle-sess") {
+      lastIdlePermDecision = msg.result?.decision ?? null;
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    const delay = process.argv.includes("--delay-init") ? 150 : 0;
+    const reply = () => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { close: {} },
+          },
+        },
+      }) + "\\n");
+    };
+    if (delay > 0) {
+      setTimeout(reply, delay);
+    } else {
+      reply();
+    }
+  } else if (msg.method === "session/new") {
+    if (process.env.FAIL_NEW_SESSION === "1") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32000, message: "session creation rejected" },
+      }) + "\\n");
+      return;
+    }
+    sessionSeq += 1;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "sess-n-" + sessionSeq },
+    }) + "\\n");
+  } else if (msg.method === "session/close") {
+    closedSessions.push(msg.params.sessionId);
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+  } else if (msg.method === "session/load") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: { code: -32001, message: "session not found" },
+    }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text ?? "";
+    if (text === "[get-closed]") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: JSON.stringify(closedSessions) },
+          },
+        },
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+      return;
+    }
+    if (text === "[wrong-session-perm]") {
+      // Request permission for sess-n-3 while active extension session is sess-n-2
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: "perm-wrong-sess",
+        method: "session/request_permission",
+        params: {
+          sessionId: "sess-n-3",
+          toolCall: { toolCallId: "t-wrong", name: "edit_file", rawInput: { path: "README.md" } },
+        },
+      }) + "\\n");
+      const permResp = await new Promise((resolve) => {
+        const onLine = (respLine) => {
+          const parsed = JSON.parse(respLine);
+          if (parsed.id === "perm-wrong-sess") {
+            rl.off("line", onLine);
+            resolve(parsed);
+          }
+        };
+        rl.on("line", onLine);
+      });
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "wrong-perm=" + permResp.result?.decision },
+          },
+        },
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+      return;
+    }
+    if (text === "[trigger-idle-perm]") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0",
+          id: "perm-idle-sess",
+          method: "session/request_permission",
+          params: {
+            sessionId: msg.params.sessionId,
+            toolCall: { toolCallId: "t-idle", name: "edit_file", rawInput: { path: "README.md" } },
+          },
+        }) + "\\n");
+      }, 15);
+      return;
+    }
+    if (text === "[get-idle-perm]") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "idle-perm=" + String(lastIdlePermDecision) },
+          },
+        },
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+      return;
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+  }
+});
+`,
+    "utf8"
+  );
+
+  const mock = createMockVscode({ isTrusted: true });
+  const warningPrompts = [];
+  mock.api.window.showWarningMessage = async (msg) => {
+    warningPrompts.push(msg);
+    return "Allow Once";
+  };
+
+  t.after(async () => {
+    await deactivate();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const ext = await activate({ subscriptions: [] }, mock.api, {
+    enableSessionSync: false,
+    enableSpokeDiscovery: false,
+    acpBinaryPath: process.execPath,
+    acpBinaryArgs: [agentPath],
+    acpCwd: repoRoot,
+  });
+
+  // 1. Start session, then verify wrong-session permission request fails closed without prompting
+  const s1 = await mock.api.commands.executeCommand("koality.newSession");
+  assert.equal(s1, null); // host not started yet
+  await ext.chatViewProvider.submitPrompt("hello");
+  assert.equal(ext.getActiveSessionId(), "sess-n-1");
+
+  const host = ext.agentHost;
+  assert.ok(host);
+
+  // Switch to a second session WITHOUT closing sess-n-1 via setActiveSessionId?
+  // First create sess-n-2 while keeping sess-n-1 closed via koality.newSession,
+  // and verify creating sess-n-2 closes sess-n-1 cleanly.
+  const s2 = await mock.api.commands.executeCommand("koality.newSession");
+  assert.equal(s2, "sess-n-2");
+  await ext.chatViewProvider.submitPrompt("[get-closed]");
+  const closedReply = ext.chatViewProvider.getMessages().at(-1)?.content ?? "[]";
+  assert.deepEqual(JSON.parse(closedReply), ["sess-n-1"]);
+
+  // Verify wrong-session permission request (sess-n-3 while active extension session is sess-n-2) fails closed
+  await host.newSession(repoRoot, []); // creates sess-n-3 on host without updating acpSessionId (still sess-n-2)
+  await ext.chatViewProvider.submitPrompt("[wrong-session-perm]");
+  assert.equal(ext.chatViewProvider.getMessages().at(-1)?.content, "wrong-perm=deny");
+  assert.equal(warningPrompts.length, 0);
+
+  // Verify idle permission request (activeTurn === undefined) also fails closed without prompting
+  await ext.chatViewProvider.submitPrompt("[trigger-idle-perm]");
+  await new Promise((r) => setTimeout(r, 45));
+  await ext.chatViewProvider.submitPrompt("[get-idle-perm]");
+  assert.equal(ext.chatViewProvider.getMessages().at(-1)?.content, "idle-perm=deny");
+  assert.equal(warningPrompts.length, 0);
+
+  // 3. Switching session also closes superseded sess-n-2 cleanly
+  await mock.api.commands.executeCommand("koality.switchSession", "other-local-sess");
+  const s4 = await mock.api.commands.executeCommand("koality.newSession");
+  assert.equal(s4, "sess-n-4");
+  await ext.chatViewProvider.submitPrompt("[get-closed]");
+  const closedAfterSwitch = ext.chatViewProvider.getMessages().at(-1)?.content ?? "[]";
+  assert.deepEqual(JSON.parse(closedAfterSwitch), ["sess-n-1", "sess-n-2"]);
+
+  // 4. koality.newSession catches newSession RPC failures cleanly without unhandled rejection
+  const origNewSession = host.newSession.bind(host);
+  host.newSession = async () => {
+    throw new Error("boom-new-session");
+  };
+  const failedNew = await mock.api.commands.executeCommand("koality.newSession");
+  assert.equal(failedNew, null);
+  assert.match(ext.chatViewProvider.getLatestMilestone(), /Failed to start new ACP session: boom-new-session/);
+  host.newSession = origNewSession;
+  await deactivate();
+
+  // 5. handleRuntimeConfigChange checks startingHost mid-startup and prompts Restart Host
+  const startupMock = createMockVscode({ isTrusted: true });
+  const startupConfigListeners = [];
+  let startupBinary = process.execPath;
+  startupMock.api.window.showInformationMessage = async (msg, ...items) => {
+    startupMock.infoMessages.push(msg);
+    return items.includes("Restart Host") ? "Restart Host" : undefined;
+  };
+  startupMock.api.workspace = {
+    isTrusted: true,
+    onDidChangeConfiguration(listener) {
+      startupConfigListeners.push(listener);
+      return { dispose() {} };
+    },
+    getConfiguration() {
+      return {
+        get: (_k, d) => d,
+        inspect(key) {
+          if (key === "harnessBinaryPath") {
+            return { key: "koality.harnessBinaryPath", defaultValue: "koality-harness", globalValue: startupBinary };
+          }
+          if (key === "permissionMode") {
+            return { key: "koality.permissionMode", defaultValue: "ask", globalValue: "ask" };
+          }
+          return undefined;
+        },
+      };
+    },
+  };
+
+  const startupExt = await activate({ subscriptions: [] }, startupMock.api, {
+    enableSessionSync: false,
+    enableSpokeDiscovery: false,
+    acpBinaryArgs: [agentPath, "--delay-init"],
+    acpCwd: repoRoot,
+  });
+
+  // Trigger startup, wait briefly so host is in startingHost (awaiting delayed initialize)
+  const ensurePromise = startupExt.ensureAgentHost();
+  await new Promise((r) => setTimeout(r, 30));
+  startupBinary = "/nonexistent/reloaded-harness";
+  for (const listener of startupConfigListeners) {
+    listener({ affectsConfiguration: (s) => s === "koality" });
+  }
+  await assert.rejects(() => ensurePromise, /cancelled|stopped/i);
+  assert.ok(startupMock.infoMessages.some((m) => /harnessBinaryPath/.test(m)));
   await deactivate();
 });

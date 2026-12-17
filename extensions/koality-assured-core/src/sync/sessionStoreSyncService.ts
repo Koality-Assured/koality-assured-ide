@@ -282,23 +282,33 @@ export class SessionStoreSyncService extends EventEmitter {
     ]);
     this.activeSessionId = options.activeSessionId ?? null;
     this.sessionLimit =
-      typeof options.sessionLimit === "number" && options.sessionLimit > 0
+      typeof options.sessionLimit === "number" &&
+      Number.isFinite(options.sessionLimit) &&
+      options.sessionLimit > 0
         ? Math.floor(options.sessionLimit)
         : DEFAULT_SESSION_LIMIT;
     this.messageLimit =
-      typeof options.messageLimit === "number" && options.messageLimit > 0
+      typeof options.messageLimit === "number" &&
+      Number.isFinite(options.messageLimit) &&
+      options.messageLimit > 0
         ? Math.floor(options.messageLimit)
         : DEFAULT_MESSAGE_LIMIT;
     this.maxMessageContentChars =
-      typeof options.maxMessageContentChars === "number" && options.maxMessageContentChars > 0
+      typeof options.maxMessageContentChars === "number" &&
+      Number.isFinite(options.maxMessageContentChars) &&
+      options.maxMessageContentChars > 0
         ? Math.floor(options.maxMessageContentChars)
         : DEFAULT_MAX_MESSAGE_CONTENT_CHARS;
     this.maxProviderDataChars =
-      typeof options.maxProviderDataChars === "number" && options.maxProviderDataChars > 0
+      typeof options.maxProviderDataChars === "number" &&
+      Number.isFinite(options.maxProviderDataChars) &&
+      options.maxProviderDataChars > 0
         ? Math.floor(options.maxProviderDataChars)
         : DEFAULT_MAX_PROVIDER_DATA_CHARS;
     this.debounceMs =
-      typeof options.debounceMs === "number" && options.debounceMs >= 0
+      typeof options.debounceMs === "number" &&
+      Number.isFinite(options.debounceMs) &&
+      options.debounceMs >= 0
         ? options.debounceMs
         : DEFAULT_DEBOUNCE_MS;
   }
@@ -337,7 +347,9 @@ export class SessionStoreSyncService extends EventEmitter {
       return [];
     }
     const effectiveLimit =
-      typeof limit === "number" && limit > 0 ? Math.floor(limit) : this.sessionLimit;
+      typeof limit === "number" && Number.isFinite(limit) && limit > 0
+        ? Math.floor(limit)
+        : this.sessionLimit;
     try {
       const rows = this.db
         .prepare(
@@ -381,12 +393,23 @@ export class SessionStoreSyncService extends EventEmitter {
       typeof limit === "number" && Number.isFinite(limit) && limit > 0
         ? Math.floor(limit)
         : this.messageLimit;
+    const contentSliceLen = this.maxMessageContentChars + 1;
+    const providerDataSliceLen = this.maxProviderDataChars + 1;
     try {
       const rows =
         typeof afterOrder === "number" && Number.isFinite(afterOrder)
           ? (this.db
               .prepare(
-                `SELECT id, session_id, message_order, role, content, input_tokens, output_tokens, provider_data, created_at
+                `SELECT
+                   id,
+                   session_id,
+                   message_order,
+                   role,
+                   substr(content, 1, ?) AS content,
+                   input_tokens,
+                   output_tokens,
+                   substr(provider_data, 1, ?) AS provider_data,
+                   created_at
                  FROM (
                    SELECT id, session_id, message_order, role, content, input_tokens, output_tokens, provider_data, created_at
                    FROM messages
@@ -396,10 +419,25 @@ export class SessionStoreSyncService extends EventEmitter {
                  )
                  ORDER BY message_order ASC`
               )
-              .all(sessionId, afterOrder, effectiveLimit) as Record<string, unknown>[])
+              .all(
+                contentSliceLen,
+                providerDataSliceLen,
+                sessionId,
+                afterOrder,
+                effectiveLimit
+              ) as Record<string, unknown>[])
           : (this.db
               .prepare(
-                `SELECT id, session_id, message_order, role, content, input_tokens, output_tokens, provider_data, created_at
+                `SELECT
+                   id,
+                   session_id,
+                   message_order,
+                   role,
+                   substr(content, 1, ?) AS content,
+                   input_tokens,
+                   output_tokens,
+                   substr(provider_data, 1, ?) AS provider_data,
+                   created_at
                  FROM (
                    SELECT id, session_id, message_order, role, content, input_tokens, output_tokens, provider_data, created_at
                    FROM messages
@@ -409,7 +447,12 @@ export class SessionStoreSyncService extends EventEmitter {
                  )
                  ORDER BY message_order ASC`
               )
-              .all(sessionId, effectiveLimit) as Record<string, unknown>[]);
+              .all(
+                contentSliceLen,
+                providerDataSliceLen,
+                sessionId,
+                effectiveLimit
+              ) as Record<string, unknown>[]);
       return rows.map((row) =>
         mapMessageRow(row, this.maxMessageContentChars, this.maxProviderDataChars)
       );

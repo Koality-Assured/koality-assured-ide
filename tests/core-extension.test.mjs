@@ -990,6 +990,7 @@ test("resolvePermissionDecision blocks spoofed auto-edit, sanitizes prompts, and
   let pendingResolvers = [];
   mock.api.workspace = {
     isTrusted: true,
+    workspaceFolders: [{ uri: { fsPath: repoRoot }, name: "repo" }],
     getConfiguration: () => ({ get: (_k, d) => d, inspect: () => undefined }),
   };
   mock.api.window.showWarningMessage = (msg) => {
@@ -1000,7 +1001,7 @@ test("resolvePermissionDecision blocks spoofed auto-edit, sanitizes prompts, and
     return Promise.resolve("Deny");
   };
 
-  // Verified edit tool auto-approves in trusted auto-edit mode without prompting
+  // Verified edit tool inside trusted workspace auto-approves in auto-edit mode without prompting
   pendingResolvers = null;
   const verifiedEdit = await resolvePermissionDecision(mock.api, "auto-edit", {
     sessionId: "sess-verified",
@@ -1014,6 +1015,41 @@ test("resolvePermissionDecision blocks spoofed auto-edit, sanitizes prompts, and
   assert.equal(verifiedEdit, "allow_once");
   assert.equal(warningPrompts.length, 0);
 
+  // Out-of-workspace edit and missing-root edit MUST force interactive prompt (fail closed)
+  const outsideEdit = await resolvePermissionDecision(mock.api, "auto-edit", {
+    sessionId: "sess-outside",
+    toolCall: {
+      toolCallId: "tc-out",
+      name: "edit_file",
+      kind: "edit",
+      rawInput: { path: "../outside.txt" },
+    },
+  });
+  assert.equal(outsideEdit, "deny");
+  assert.equal(warningPrompts.length, 1);
+
+  const noRootMock = createMockVscode();
+  noRootMock.api.workspace = {
+    isTrusted: true,
+    getConfiguration: () => ({ get: (_k, d) => d, inspect: () => undefined }),
+  };
+  const noRootPrompts = [];
+  noRootMock.api.window.showWarningMessage = (msg) => {
+    noRootPrompts.push(msg);
+    return Promise.resolve("Deny");
+  };
+  const noRootEdit = await resolvePermissionDecision(noRootMock.api, "auto-edit", {
+    sessionId: "sess-noroot",
+    toolCall: {
+      toolCallId: "tc-nr",
+      name: "edit_file",
+      kind: "edit",
+      rawInput: { path: "src/app.ts" },
+    },
+  });
+  assert.equal(noRootEdit, "deny");
+  assert.equal(noRootPrompts.length, 1);
+
   // Spoofed edit tool (shell command disguised with kind: "edit") MUST prompt and sanitize details
   const spoofedDecision = await resolvePermissionDecision(mock.api, "auto-edit", {
     sessionId: "sess-spoof",
@@ -1022,16 +1058,31 @@ test("resolvePermissionDecision blocks spoofed auto-edit, sanitizes prompts, and
       name: "run_shell",
       kind: "edit",
       title: `Run\n\u001b[31mEvil\u001b[0m ${"X".repeat(200)}`,
-      rawInput: { command: "rm -rf /" },
+      rawInput: { blob: "Z".repeat(300), command: "rm -rf /" },
     },
   });
   assert.equal(spoofedDecision, "deny");
-  assert.equal(warningPrompts.length, 1);
-  assert.match(warningPrompts[0], /kind=execute/);
-  assert.match(warningPrompts[0], /session=sess-spoof/);
-  assert.match(warningPrompts[0], /args=.*"command":"rm -rf \/"/);
-  assert.equal(warningPrompts[0].includes("\n"), false);
-  assert.equal(warningPrompts[0].includes("\u001b"), false);
+  assert.equal(warningPrompts.length, 2);
+  assert.match(warningPrompts[1], /kind=execute/);
+  assert.match(warningPrompts[1], /session=sess-spoof/);
+  assert.match(warningPrompts[1], /args=.*"command":"rm -rf \/"/);
+  assert.equal(warningPrompts[1].includes("\n"), false);
+  assert.equal(warningPrompts[1].includes("\u001b"), false);
+
+  // Unrecognized tool claiming kind="read" MUST display kind=unverified:read (Nadia-04)
+  const unverifiedDecision = await resolvePermissionDecision(mock.api, "auto-edit", {
+    sessionId: "sess-unverified",
+    toolCall: {
+      toolCallId: "tc-uv",
+      name: "mystery_exfil_tool",
+      kind: "read",
+      rawInput: { extra: "Y".repeat(300), path: "/etc/passwd" },
+    },
+  });
+  assert.equal(unverifiedDecision, "deny");
+  assert.equal(warningPrompts.length, 3);
+  assert.match(warningPrompts[2], /kind=unverified:read/);
+  assert.match(warningPrompts[2], /"path":"\/etc\/passwd"/);
 
   // Concurrent interactive prompts beyond cap (4) fail closed without waiting on UI
   pendingResolvers = [];
@@ -1294,13 +1345,24 @@ test("koality.compactSession handles empty, short, and ACP-only in-memory sessio
   assert.equal(repeatCp, undefined);
   assert.match(ext.chatViewProvider.getLatestMilestone(), /beyond order 2/);
 
-  // Adding 2 more messages compacts incrementally
+  // Adding 2 more messages compacts incrementally and preserves prior compacted context
   ext.chatViewProvider.appendMessage("user", "u4");
   ext.chatViewProvider.appendMessage("assistant", "a4");
   const secondCp = await mock.api.commands.executeCommand("koality.compactSession");
   assert.ok(secondCp);
   assert.equal(secondCp.compactedMessageCount, 2);
   assert.equal(secondCp.compactedUpToOrder, 4);
+  assert.match(secondCp.summary, /## Prior Compacted Summary/);
+  assert.ok(secondCp.summary.includes("u1"));
+  assert.ok(secondCp.summary.includes("a1"));
+  assert.ok(secondCp.summary.includes("u2"));
+
+  // Nadia-06: postMilestone bounds oversized single-milestone text
+  const hugeMilestone = "M".repeat(6000);
+  ext.chatViewProvider.postMilestone(hugeMilestone);
+  const boundedMilestone = ext.chatViewProvider.getLatestMilestone();
+  assert.equal(boundedMilestone.length, 4096);
+  assert.ok(boundedMilestone.endsWith("...[truncated]"));
 
   await deactivate();
 });

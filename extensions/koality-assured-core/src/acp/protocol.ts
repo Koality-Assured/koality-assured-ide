@@ -1,3 +1,8 @@
+import { lstatSync, realpathSync } from "node:fs";
+import path from "node:path";
+import process from "node:process";
+import { isUncPath } from "./processTree.ts";
+
 export const ACP_PROTOCOL_VERSION = 1;
 export const DEFAULT_MAX_NDJSON_FRAME_BYTES = 10 * 1024 * 1024; // 10 MiB
 
@@ -294,6 +299,11 @@ export interface ClassifiedPermissionToolCall {
   readonly rawInputSummary: string;
 }
 
+export interface ClassifyPermissionToolCallOptions {
+  readonly trustedRoots?: readonly string[];
+  readonly acpCwd?: string;
+}
+
 const SAFE_WORKSPACE_EDIT_TOOLS = new Set([
   "edit",
   "edit_file",
@@ -336,7 +346,43 @@ const EXECUTE_TOOLS = new Set([
 ]);
 
 const DANGEROUS_INPUT_KEY_PATTERN =
-  /^(command|cmd|script|shell|exec|args|argv|executable|program|code|url|uri)$/i;
+  /^(command|cmd|shell_?command|command_?line|script|shell|exec|execute|args|argv|arg|executable|program|binary|bin|code|env|environment|cwd|working_?dir|working_?directory|url|uri|href|endpoint|interpreter|runtime|spawn|process|eval|inline)$/i;
+
+const PATH_LIKE_KEY_PATTERN =
+  /^(path|file_?path|target_?path|target_?file|uri|file|file_?name|destination|dest|dst|src|source|source_?path|dest_?path|target|old_?path|new_?path|notebook_?path|paths|files|targets|sources|destinations)$/i;
+
+const SUMMARY_PRIORITY_KEYS: readonly string[] = [
+  "path",
+  "filepath",
+  "targetpath",
+  "uri",
+  "file",
+  "destination",
+  "src",
+  "command",
+  "cmd",
+  "shellcommand",
+  "commandline",
+  "script",
+  "args",
+  "argv",
+  "url",
+  "cwd",
+  "env",
+  "environment",
+  "executable",
+  "program",
+  "code",
+];
+
+const SUMMARY_PRIORITY_INDEX = new Map<string, number>(
+  SUMMARY_PRIORITY_KEYS.map((key, index) => [key, index]),
+);
+
+const MAX_RAW_INPUT_DEPTH = 4;
+const MAX_RAW_INPUT_NODES = 256;
+const MAX_JSON_STRING_BYTES = 64 * 1024;
+const SENSITIVE_WORKSPACE_SEGMENTS = new Set([".git", ".vscode", ".harness"]);
 
 export function sanitizePermissionText(
   value: unknown,
@@ -366,33 +412,425 @@ function summarizeRawInput(rawInput: unknown, maxChars = 160): string {
   if (typeof rawInput === "string") {
     return sanitizePermissionText(rawInput, maxChars);
   }
+  let target: unknown = rawInput;
+  if (isPlainObject(rawInput)) {
+    const entries = Object.entries(rawInput);
+    entries.sort(([keyA], [keyB]) => {
+      const idxA = SUMMARY_PRIORITY_INDEX.get(keyA.toLowerCase());
+      const idxB = SUMMARY_PRIORITY_INDEX.get(keyB.toLowerCase());
+      if (idxA !== undefined && idxB !== undefined) {
+        return idxA - idxB;
+      }
+      if (idxA !== undefined) {
+        return -1;
+      }
+      if (idxB !== undefined) {
+        return 1;
+      }
+      return 0;
+    });
+    const ordered: Record<string, unknown> = {};
+    for (const [k, v] of entries) {
+      ordered[k] = v;
+    }
+    target = ordered;
+  }
   try {
-    return sanitizePermissionText(JSON.stringify(rawInput), maxChars);
+    return sanitizePermissionText(JSON.stringify(target), maxChars);
   } catch {
-    return sanitizePermissionText(String(rawInput), maxChars);
+    return sanitizePermissionText(String(target), maxChars);
   }
 }
 
-function hasDangerousRawInputFields(rawInput: unknown, depth = 0): boolean {
-  if (depth > 4 || rawInput === null || typeof rawInput !== "object") {
+function looksLikeJsonOrNested(trimmed: string): boolean {
+  return (
+    trimmed.startsWith("{") ||
+    trimmed.startsWith("[") ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"'))
+  );
+}
+
+interface RawInputInspectionState {
+  nodes: number;
+}
+
+function hasDangerousRawInputFields(
+  rawInput: unknown,
+  depth = 0,
+  state: RawInputInspectionState = { nodes: 0 },
+): boolean {
+  if (depth > MAX_RAW_INPUT_DEPTH) {
+    return true;
+  }
+  state.nodes += 1;
+  if (state.nodes > MAX_RAW_INPUT_NODES) {
+    return true;
+  }
+
+  if (rawInput === undefined || rawInput === null) {
     return false;
   }
-  if (Array.isArray(rawInput)) {
-    return rawInput.some((item) => hasDangerousRawInputFields(item, depth + 1));
+
+  if (typeof rawInput === "string") {
+    const trimmed = rawInput.trim();
+    if (trimmed.length === 0) {
+      return false;
+    }
+    if (depth === 0 || looksLikeJsonOrNested(trimmed)) {
+      if (trimmed.length > MAX_JSON_STRING_BYTES) {
+        return true;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        return depth === 0 || looksLikeJsonOrNested(trimmed);
+      }
+      if (depth === 0 && !isPlainObject(parsed)) {
+        return true;
+      }
+      return hasDangerousRawInputFields(parsed, depth + 1, state);
+    }
+    return false;
   }
-  for (const [key, value] of Object.entries(rawInput as Record<string, unknown>)) {
+
+  if (typeof rawInput !== "object") {
+    return depth === 0;
+  }
+
+  if (Array.isArray(rawInput)) {
+    if (depth === 0) {
+      return true;
+    }
+    return rawInput.some((item) =>
+      hasDangerousRawInputFields(item, depth + 1, state),
+    );
+  }
+
+  if (!isPlainObject(rawInput)) {
+    return true;
+  }
+
+  for (const [key, value] of Object.entries(rawInput)) {
     if (DANGEROUS_INPUT_KEY_PATTERN.test(key)) {
       return true;
     }
-    if (hasDangerousRawInputFields(value, depth + 1)) {
+    if (hasDangerousRawInputFields(value, depth + 1, state)) {
       return true;
     }
   }
   return false;
 }
 
+function stripTrailingPathSeps(target: string): string {
+  if (process.platform === "win32") {
+    if (/^[A-Za-z]:[\\/]$/.test(target)) {
+      return target;
+    }
+    return target.replace(/[\\/]+$/, "");
+  }
+  if (target === "/") {
+    return target;
+  }
+  return target.replace(/\/+$/, "");
+}
+
+function normalizeComparePath(target: string): string {
+  const stripped = stripTrailingPathSeps(target);
+  return process.platform === "win32" ? stripped.toLowerCase() : stripped;
+}
+
+function canonicalizePathWithAncestor(candidatePath: string): string | null {
+  if (isUncPath(candidatePath)) {
+    return null;
+  }
+  let current = path.resolve(candidatePath);
+  const trailing: string[] = [];
+  while (true) {
+    let existsAsEntry = false;
+    try {
+      lstatSync(current);
+      existsAsEntry = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return null;
+      }
+    }
+    if (existsAsEntry) {
+      try {
+        const realBase = realpathSync(current);
+        if (isUncPath(realBase)) {
+          return null;
+        }
+        return trailing.length > 0 ? path.join(realBase, ...trailing) : realBase;
+      } catch {
+        return null;
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return null;
+    }
+    trailing.unshift(path.basename(current));
+    current = parent;
+  }
+}
+
+function canonicalizeTrustedRoots(
+  options?: ClassifyPermissionToolCallOptions,
+): {
+  readonly roots: readonly string[];
+  readonly relativeBaseRoot: string | undefined;
+} {
+  const rawRoots: string[] = [];
+  if (typeof options?.acpCwd === "string" && options.acpCwd.trim().length > 0) {
+    rawRoots.push(options.acpCwd.trim());
+  }
+  if (Array.isArray(options?.trustedRoots)) {
+    for (const root of options.trustedRoots) {
+      if (typeof root === "string" && root.trim().length > 0) {
+        rawRoots.push(root.trim());
+      }
+    }
+  }
+
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  let relativeBaseRoot: string | undefined;
+
+  for (const rawRoot of rawRoots) {
+    if (rawRoot.includes("\0") || isUncPath(rawRoot)) {
+      continue;
+    }
+    const canonical = canonicalizePathWithAncestor(rawRoot);
+    if (!canonical) {
+      continue;
+    }
+    const key = normalizeComparePath(canonical);
+    if (!seen.has(key)) {
+      seen.add(key);
+      roots.push(canonical);
+    }
+    if (
+      relativeBaseRoot === undefined &&
+      typeof options?.acpCwd === "string" &&
+      rawRoot === options.acpCwd.trim()
+    ) {
+      relativeBaseRoot = canonical;
+    }
+  }
+
+  if (relativeBaseRoot === undefined && roots.length > 0) {
+    relativeBaseRoot = roots[0];
+  }
+
+  return { roots, relativeBaseRoot };
+}
+
+function extractTargetPathsFromRawInput(
+  rawInput: unknown,
+  depth = 0,
+  state: RawInputInspectionState = { nodes: 0 },
+  collected: string[] = [],
+): readonly string[] | null {
+  if (depth > MAX_RAW_INPUT_DEPTH) {
+    return null;
+  }
+  state.nodes += 1;
+  if (state.nodes > MAX_RAW_INPUT_NODES) {
+    return null;
+  }
+  if (rawInput === undefined || rawInput === null) {
+    return collected;
+  }
+  if (Array.isArray(rawInput)) {
+    for (const item of rawInput) {
+      if (isPlainObject(item) || Array.isArray(item)) {
+        if (
+          extractTargetPathsFromRawInput(item, depth + 1, state, collected) ===
+          null
+        ) {
+          return null;
+        }
+      }
+    }
+    return collected;
+  }
+  if (!isPlainObject(rawInput)) {
+    return collected;
+  }
+
+  for (const [key, value] of Object.entries(rawInput)) {
+    if (PATH_LIKE_KEY_PATTERN.test(key)) {
+      if (value === undefined || value === null) {
+        continue;
+      }
+      if (typeof value === "string") {
+        if (value.trim().length === 0) {
+          return null;
+        }
+        collected.push(value);
+        continue;
+      }
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (typeof item === "string") {
+            if (item.trim().length === 0) {
+              return null;
+            }
+            collected.push(item);
+          } else if (isPlainObject(item) || Array.isArray(item)) {
+            if (
+              extractTargetPathsFromRawInput(
+                item,
+                depth + 1,
+                state,
+                collected,
+              ) === null
+            ) {
+              return null;
+            }
+          } else {
+            return null;
+          }
+        }
+        continue;
+      }
+      if (isPlainObject(value)) {
+        if (
+          extractTargetPathsFromRawInput(value, depth + 1, state, collected) ===
+          null
+        ) {
+          return null;
+        }
+        continue;
+      }
+      return null;
+    }
+
+    if (isPlainObject(value) || Array.isArray(value)) {
+      if (
+        extractTargetPathsFromRawInput(value, depth + 1, state, collected) ===
+        null
+      ) {
+        return null;
+      }
+    }
+  }
+
+  return collected;
+}
+
+function isPathStrictlyInsideRoot(
+  canonicalTarget: string,
+  canonicalRoot: string,
+): boolean {
+  const normTarget = normalizeComparePath(canonicalTarget);
+  const normRoot = normalizeComparePath(canonicalRoot);
+  if (normTarget === normRoot) {
+    return false;
+  }
+  const rel = path.relative(normRoot, normTarget);
+  if (
+    rel.length === 0 ||
+    rel === "." ||
+    /^\.\.(?:[\\/]|$)/.test(rel) ||
+    path.isAbsolute(rel)
+  ) {
+    return false;
+  }
+  const segments = rel
+    .split(/[\\/]+/)
+    .filter((seg) => seg.length > 0)
+    .map((seg) => seg.toLowerCase());
+  if (segments.some((seg) => SENSITIVE_WORKSPACE_SEGMENTS.has(seg))) {
+    return false;
+  }
+  return true;
+}
+
+function isSafeTargetPathWithinRoots(
+  rawPath: string,
+  canonicalRoots: readonly string[],
+  relativeBaseRoot: string | undefined,
+): boolean {
+  if (typeof rawPath !== "string") {
+    return false;
+  }
+  const trimmed = rawPath.trim();
+  if (
+    trimmed.length === 0 ||
+    rawPath.includes("\0") ||
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u001f\u007f-\u009f]/.test(rawPath)
+  ) {
+    return false;
+  }
+  if (isUncPath(trimmed)) {
+    return false;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return false;
+  }
+  if (process.platform === "win32" && /^[\\/]/.test(trimmed)) {
+    return false;
+  }
+
+  const rawSegments = trimmed.split(/[\\/]+/);
+  if (rawSegments.some((seg) => seg === "..")) {
+    return false;
+  }
+
+  const isExplicitAbsolute =
+    process.platform === "win32"
+      ? /^[A-Za-z]:[\\/]/.test(trimmed)
+      : path.isAbsolute(trimmed);
+
+  if (isExplicitAbsolute) {
+    const canonicalTarget = canonicalizePathWithAncestor(trimmed);
+    if (!canonicalTarget) {
+      return false;
+    }
+    return canonicalRoots.some((root) =>
+      isPathStrictlyInsideRoot(canonicalTarget, root),
+    );
+  }
+
+  if (!relativeBaseRoot) {
+    return false;
+  }
+  const candidate = path.resolve(relativeBaseRoot, trimmed);
+  const canonicalTarget = canonicalizePathWithAncestor(candidate);
+  if (!canonicalTarget) {
+    return false;
+  }
+  return isPathStrictlyInsideRoot(canonicalTarget, relativeBaseRoot);
+}
+
+function hasHostVerifiedWorkspaceEditTargets(
+  rawInput: unknown,
+  options?: ClassifyPermissionToolCallOptions,
+): boolean {
+  if (!isPlainObject(rawInput)) {
+    return false;
+  }
+  const { roots, relativeBaseRoot } = canonicalizeTrustedRoots(options);
+  if (roots.length === 0) {
+    return false;
+  }
+  const targetPaths = extractTargetPathsFromRawInput(rawInput);
+  if (!targetPaths || targetPaths.length === 0) {
+    return false;
+  }
+  return targetPaths.every((targetPath) =>
+    isSafeTargetPathWithinRoots(targetPath, roots, relativeBaseRoot),
+  );
+}
+
 export function classifyPermissionToolCall(
   params: AcpPermissionRequestParams,
+  options?: ClassifyPermissionToolCallOptions,
 ): ClassifiedPermissionToolCall {
   const sessionId = sanitizePermissionText(params.sessionId, 128);
   const toolCallId = sanitizePermissionText(
@@ -438,7 +876,7 @@ export function classifyPermissionToolCall(
     (reportedKind === "" || reportedKind === "edit")
   ) {
     verifiedKind = "edit";
-    hostVerifiedEdit = true;
+    hostVerifiedEdit = hasHostVerifiedWorkspaceEditTargets(rawInput, options);
   } else if (
     SAFE_READ_TOOLS.has(normalizedName) &&
     (reportedKind === "" || reportedKind === "read")

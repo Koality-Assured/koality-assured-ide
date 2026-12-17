@@ -979,7 +979,7 @@ function createSyntheticAcpChild(onClientJsonRpc) {
 }
 
 test("classifyPermissionToolCall blocks spoofed edit classifications and sanitizes metadata", () => {
-  const validEdit = classifyPermissionToolCall({
+  const validEditNoRoot = classifyPermissionToolCall({
     sessionId: "sess-1",
     toolCall: {
       toolCallId: "tc-1",
@@ -988,6 +988,21 @@ test("classifyPermissionToolCall blocks spoofed edit classifications and sanitiz
       rawInput: { path: "src/app.ts", content: "ok" },
     },
   });
+  assert.equal(validEditNoRoot.hostVerifiedEdit, false);
+  assert.equal(validEditNoRoot.verifiedKind, "edit");
+
+  const validEdit = classifyPermissionToolCall(
+    {
+      sessionId: "sess-1",
+      toolCall: {
+        toolCallId: "tc-1",
+        name: "edit_file",
+        kind: "edit",
+        rawInput: { path: "src/app.ts", content: "ok" },
+      },
+    },
+    { trustedRoots: [repoRoot], acpCwd: repoRoot },
+  );
   assert.equal(validEdit.hostVerifiedEdit, true);
   assert.equal(validEdit.verifiedKind, "edit");
 
@@ -1221,4 +1236,286 @@ test("HarnessAgentHostService enforces active sessionId & concurrency bounds on 
   } finally {
     await host.stop();
   }
+});
+
+test("Nadia-01: classifyPermissionToolCall enforces fail-closed depth/JSON/key checks, workspace containment, and prioritized summary", () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "ka-nadia01-"));
+  const workspaceDir = path.join(tempDir, "ws");
+  const outsideDir = path.join(tempDir, "outside");
+  mkdirSync(path.join(workspaceDir, "src"), { recursive: true });
+  mkdirSync(path.join(workspaceDir, ".git", "hooks"), { recursive: true });
+  mkdirSync(path.join(workspaceDir, ".vscode"), { recursive: true });
+  mkdirSync(path.join(workspaceDir, ".harness"), { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  writeFileSync(path.join(outsideDir, "secret.txt"), "secret", "utf8");
+
+  try {
+    // 1. Depth > 4 fails closed as execute
+    const deepInput = classifyPermissionToolCall(
+      {
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "tc-deep",
+          name: "edit_file",
+          kind: "edit",
+          rawInput: { path: "src/a.ts", a: { b: { c: { d: { e: "too-deep" } } } } },
+        },
+      },
+      { trustedRoots: [workspaceDir] },
+    );
+    assert.equal(deepInput.verifiedKind, "execute");
+    assert.equal(deepInput.hostVerifiedEdit, false);
+
+    // 2. Stringified JSON rawInput (dangerous, non-plain, and malformed JSON) fails closed
+    for (const rawInput of [
+      '{"shellCommand":"whoami"}',
+      '["rm","-rf","/"]',
+      "{malformed-json",
+      { payload: '{"commandLine":"dir"}' },
+      { payload: "{broken-nested" },
+      { path: "src/a.ts", env: { PATH: "/evil" } },
+      { path: "src/a.ts", environment: { FOO: "bar" } },
+      { path: "src/a.ts", script: "echo hi" },
+      { path: "src/a.ts", code: "process.exit(1)" },
+      { path: "src/a.ts", executable: "/bin/sh" },
+      { path: "src/a.ts", cwd: "/tmp" },
+    ]) {
+      const res = classifyPermissionToolCall(
+        {
+          sessionId: "s1",
+          toolCall: { toolCallId: "tc-str", name: "edit_file", kind: "edit", rawInput },
+        },
+        { trustedRoots: [workspaceDir] },
+      );
+      assert.equal(res.verifiedKind, "execute");
+      assert.equal(res.hostVerifiedEdit, false);
+    }
+
+    // 3. Path traversal, outside-root, UNC, missing path, and sensitive subpaths force hostVerifiedEdit=false
+    for (const badRawInput of [
+      undefined,
+      { content: "missing path" },
+      { path: "../outside/secret.txt" },
+      { filePath: path.join(outsideDir, "secret.txt") },
+      { path: "src/a.ts", destination: path.join(outsideDir, "exfil.txt") },
+      { targetPath: "\\\\fileserver\\share\\evil.txt" },
+      { path: ".git/hooks/pre-commit" },
+      { path: ".git/config" },
+      { path: ".vscode/settings.json" },
+      { path: ".harness/state.db" },
+    ]) {
+      const res = classifyPermissionToolCall(
+        {
+          sessionId: "s1",
+          toolCall: { toolCallId: "tc-bad-path", name: "edit_file", kind: "edit", rawInput: badRawInput },
+        },
+        { trustedRoots: [workspaceDir], acpCwd: workspaceDir },
+      );
+      assert.equal(res.hostVerifiedEdit, false);
+    }
+
+    // 4. Symlink escape inside workspace is rejected (for both existing and new child paths)
+    const linkPath = path.join(workspaceDir, "src", "escape-link");
+    const symType = process.platform === "win32" ? "junction" : "dir";
+    symlinkSync(outsideDir, linkPath, symType);
+    const symlinkExisting = classifyPermissionToolCall(
+      {
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "tc-sym-1",
+          name: "edit_file",
+          kind: "edit",
+          rawInput: { path: "src/escape-link/secret.txt" },
+        },
+      },
+      { trustedRoots: [workspaceDir], acpCwd: workspaceDir },
+    );
+    assert.equal(symlinkExisting.hostVerifiedEdit, false);
+
+    const symlinkNewFile = classifyPermissionToolCall(
+      {
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "tc-sym-2",
+          name: "write_file",
+          kind: "edit",
+          rawInput: { filePath: "src/escape-link/new-subdir/pwn.txt" },
+        },
+      },
+      { trustedRoots: [workspaceDir], acpCwd: workspaceDir },
+    );
+    assert.equal(symlinkNewFile.hostVerifiedEdit, false);
+
+    // 5. summarizeRawInput prioritizes security-relevant keys ahead of bulky trailing keys
+    const prioritized = classifyPermissionToolCall({
+      sessionId: "s1",
+      toolCall: {
+        toolCallId: "tc-prio",
+        name: "run_shell",
+        kind: "execute",
+        rawInput: {
+          content: "A".repeat(400),
+          command: "rm -rf /",
+          path: "/etc/passwd",
+        },
+      },
+    });
+    assert.ok(prioritized.rawInputSummary.includes('"path":"/etc/passwd"'));
+    assert.ok(prioritized.rawInputSummary.includes('"command":"rm -rf /"'));
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
+test("Nadia-02/Nadia-03/Nadia-05: HarnessAgentHostService tolerates malformed options, guards stale-child respondOnce, and resets stopPromise on restart", async () => {
+  // 1. Malformed options never throw TypeError or unhandled rejections (normal & concurrency overflow)
+  const hostErrors = [];
+  const hostResponses = [];
+  let synth;
+  const optionsHost = new HarnessAgentHostService({
+    command: process.execPath,
+    maxConcurrentPermissionRequests: 1,
+    spawnProcess: () => {
+      synth = createSyntheticAcpChild((msg, ctx) => {
+        if (msg.id !== undefined && msg.method === undefined) {
+          hostResponses.push(msg);
+          return;
+        }
+        if (msg.method === "initialize") {
+          ctx.send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === "session/new") {
+          ctx.send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-opt" } });
+        }
+      });
+      void Promise.resolve().then(() => synth.emit("spawn"));
+      return synth;
+    },
+    onPermissionRequest: async (params) => {
+      assert.ok(Array.isArray(params.options));
+      assert.equal(params.options.length, 1);
+      assert.equal(params.options[0].optionId, "allow_once");
+      await new Promise((r) => setTimeout(r, 25));
+      return "allow_once";
+    },
+  });
+  optionsHost.on("error", (err) => hostErrors.push(err));
+
+  try {
+    await optionsHost.start();
+    await optionsHost.initialize();
+    await optionsHost.newSession(repoRoot, []);
+
+    synth.stdout.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: "perm-opt-1",
+        method: "session/request_permission",
+        params: {
+          sessionId: "s-opt",
+          toolCall: { toolCallId: "t1", name: "edit_file" },
+          options: [null, 42, { optionId: "" }, { optionId: 9 }, { optionId: "allow_once", kind: "allow_once" }],
+        },
+      })}\n`,
+    );
+    // Overflow with non-array options ("bad-options") must deny cleanly without throwing
+    synth.stdout.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: "perm-opt-2",
+        method: "session/request_permission",
+        params: {
+          sessionId: "s-opt",
+          toolCall: { toolCallId: "t2", name: "edit_file" },
+          options: "not-an-array",
+        },
+      })}\n`,
+    );
+    await new Promise((r) => setTimeout(r, 50));
+
+    const r1 = hostResponses.find((r) => r.id === "perm-opt-1");
+    const r2 = hostResponses.find((r) => r.id === "perm-opt-2");
+    assert.equal(r1?.result?.decision, "allow_once");
+    assert.equal(r2?.result?.decision, "deny");
+    assert.equal(r2?.result?.outcome?.outcome, "cancelled");
+    assert.deepEqual(hostErrors, []);
+  } finally {
+    await optionsHost.stop();
+  }
+
+  // 2. Stale-child respondOnce guard & stopPromise reset on exit-triggered restart
+  let spawnCount = 0;
+  let releaseOldPerm;
+  const child2Writes = [];
+  let child1;
+  let child2;
+  const lifecycleHost = new HarnessAgentHostService({
+    command: process.execPath,
+    spawnProcess: () => {
+      spawnCount += 1;
+      const currentSpawn = spawnCount;
+      const child = createSyntheticAcpChild((msg, ctx) => {
+        if (currentSpawn === 2) {
+          child2Writes.push(msg);
+        }
+        if (msg.method === "initialize") {
+          ctx.send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === "session/new") {
+          ctx.send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: `s-c${currentSpawn}` } });
+        }
+      });
+      if (currentSpawn === 1) {
+        child1 = child;
+      } else {
+        child2 = child;
+      }
+      void Promise.resolve().then(() => child.emit("spawn"));
+      return child;
+    },
+    onPermissionRequest: (params) => {
+      if (params.sessionId === "s-c1") {
+        return new Promise((resolve) => {
+          releaseOldPerm = resolve;
+        });
+      }
+      return "allow_once";
+    },
+  });
+
+  await lifecycleHost.start();
+  await lifecycleHost.initialize();
+  await lifecycleHost.newSession(repoRoot, []);
+  child1.stdout.write(
+    `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: "stale-perm-id",
+      method: "session/request_permission",
+      params: { sessionId: "s-c1", toolCall: { toolCallId: "t-old", name: "edit_file" } },
+    })}\n`,
+  );
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Exit listener synchronously triggers start() and then stop() on the restarted instance
+  let restartPromise;
+  let secondStopPromise;
+  lifecycleHost.once("exit", () => {
+    if (spawnCount === 1) {
+      restartPromise = lifecycleHost.start().then(() => {
+        secondStopPromise = lifecycleHost.stop();
+      });
+    }
+  });
+  await lifecycleHost.stop();
+  await restartPromise;
+  assert.ok(secondStopPromise, "Expected second stop() after exit-triggered start()");
+  await secondStopPromise;
+  assert.equal(lifecycleHost.isRunning, false);
+  assert.notEqual(child2, undefined);
+
+  // Even if old permission resolves after restart/stop, child2 never receives child1's response
+  releaseOldPerm("allow_once");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(
+    child2Writes.some((msg) => msg.id === "stale-perm-id"),
+    false,
+  );
 });

@@ -9,6 +9,7 @@ import type {
 
 const DEFAULT_KEEP_LAST_MESSAGES = 4;
 const DEFAULT_MAX_EXCERPT_CHARS = 1200;
+const DEFAULT_MAX_PRIOR_SUMMARY_CHARS = 16_384;
 const CANONICAL_ROLE_ORDER = ["system", "user", "assistant", "tool"] as const;
 const CITATION_PATTERN =
   /\[[^\]]+\]\([^)]+\)|https?:\/\/[^\s)>\]"']+|file:\/\/[^\s)>\]"']+|\[(?:\d+|\^[^\]]+)\]/g;
@@ -153,6 +154,43 @@ function formatMessageEntries(
   });
 }
 
+function extractMarkdownSection(markdown: string, heading: string): string {
+  const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`(?:^|\\r?\\n)## ${escaped}\\r?\\n([\\s\\S]*?)(?=\\r?\\n## |\\s*$)`);
+  const match = markdown.match(pattern);
+  return match ? match[1].trim() : "";
+}
+
+function formatPriorCompactedContext(previousSummary: string): string[] {
+  const trimmed = previousSummary.trim();
+  if (trimmed.length === 0) {
+    return [];
+  }
+
+  let contextBody: string;
+  if (trimmed.startsWith("# Compaction Checkpoint:")) {
+    const priorBlock = extractMarkdownSection(trimmed, "Prior Compacted Summary");
+    const historyBlock = extractMarkdownSection(trimmed, "Compacted History");
+    const parts = [priorBlock, historyBlock].filter(
+      (part) => part.length > 0 && part !== "- _(none)_"
+    );
+    contextBody = parts.length > 0 ? parts.join("\n") : trimmed;
+  } else {
+    contextBody = trimmed;
+  }
+
+  const bounded =
+    contextBody.length > DEFAULT_MAX_PRIOR_SUMMARY_CHARS
+      ? formatPreservedContent(contextBody, DEFAULT_MAX_PRIOR_SUMMARY_CHARS)
+      : contextBody;
+
+  return [
+    "",
+    "## Prior Compacted Summary",
+    bounded,
+  ];
+}
+
 export function buildCanonicalCheckpointPayload(
   sessionId: string,
   compactedUpToOrder: number,
@@ -248,6 +286,11 @@ export class CompactionService {
         : "none";
     const sessionLabel = session.title.length > 0 ? session.title : session.id;
 
+    const priorSummaryLines =
+      typeof options.previousSummary === "string"
+        ? formatPriorCompactedContext(options.previousSummary)
+        : [];
+
     const lines: string[] = [
       `# Compaction Checkpoint: ${sessionLabel}`,
       "",
@@ -257,6 +300,7 @@ export class CompactionService {
       `- **Compacted Messages:** ${compacted.length} (orders: ${orderRange}, upToOrder=${compactedUpToOrder})`,
       `- **Retained Tail Messages:** ${retained.length}`,
       `- **Token Accounting:** compacted_in=${compactedTokens.inputTokens}, compacted_out=${compactedTokens.outputTokens}, compacted_total=${compactedTokens.totalTokens}, retained_in=${retainedTokens.inputTokens}, retained_out=${retainedTokens.outputTokens}, retained_total=${retainedTokens.totalTokens}, original_total=${originalTotalTokens}`,
+      ...priorSummaryLines,
       "",
       "## Role Distribution (Compacted)",
       ...formatRoleCounts(compacted),

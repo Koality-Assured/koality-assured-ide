@@ -35,12 +35,14 @@ export interface ChatViewLimits {
   readonly maxMessageChars?: number;
   readonly maxTranscriptChars?: number;
   readonly maxStreamChars?: number;
+  readonly maxMilestoneChars?: number;
 }
 
 export const DEFAULT_CHAT_MAX_MESSAGES = 200;
 export const DEFAULT_CHAT_MAX_MESSAGE_CHARS = 32_768;
 export const DEFAULT_CHAT_MAX_TRANSCRIPT_CHARS = 512_000;
 export const DEFAULT_CHAT_MAX_STREAM_CHARS = 256_000;
+export const DEFAULT_CHAT_MAX_MILESTONE_CHARS = 4_096;
 const MESSAGE_TRUNCATION_NOTICE = "\n...[truncated]";
 const STREAM_TRUNCATION_NOTICE = "\n...[stream output truncated]";
 
@@ -72,6 +74,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
   private readonly maxMessageChars: number;
   private readonly maxTranscriptChars: number;
   private readonly maxStreamChars: number;
+  private readonly maxMilestoneChars: number;
   private readonly messages: ChatMessage[] = [];
   private readonly disposables: Disposable[] = [];
   private readonly viewDisposables: Disposable[] = [];
@@ -112,16 +115,30 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       limits.maxStreamChars > 0
         ? Math.floor(limits.maxStreamChars)
         : DEFAULT_CHAT_MAX_STREAM_CHARS;
+    this.maxMilestoneChars =
+      typeof limits.maxMilestoneChars === "number" &&
+      Number.isFinite(limits.maxMilestoneChars) &&
+      limits.maxMilestoneChars > 0
+        ? Math.floor(limits.maxMilestoneChars)
+        : DEFAULT_CHAT_MAX_MILESTONE_CHARS;
+  }
+
+  private clampText(content: string, maxChars: number): string {
+    if (content.length <= maxChars) {
+      return content;
+    }
+    if (maxChars <= MESSAGE_TRUNCATION_NOTICE.length) {
+      return content.slice(0, maxChars);
+    }
+    return `${content.slice(0, maxChars - MESSAGE_TRUNCATION_NOTICE.length)}${MESSAGE_TRUNCATION_NOTICE}`;
   }
 
   private clampMessageContent(content: string): string {
-    if (content.length <= this.maxMessageChars) {
-      return content;
-    }
-    if (this.maxMessageChars <= MESSAGE_TRUNCATION_NOTICE.length) {
-      return content.slice(0, this.maxMessageChars);
-    }
-    return `${content.slice(0, this.maxMessageChars - MESSAGE_TRUNCATION_NOTICE.length)}${MESSAGE_TRUNCATION_NOTICE}`;
+    return this.clampText(content, this.maxMessageChars);
+  }
+
+  private clampMilestoneText(text: string): string {
+    return this.clampText(text, this.maxMilestoneChars);
   }
 
   private enforceTranscriptBounds(): void {
@@ -260,11 +277,13 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
   }
 
   postMilestone(text: string): void {
-    this.latestMilestone = text;
+    const safeText = typeof text === "string" ? text : String(text ?? "");
+    const bounded = this.clampMilestoneText(safeText);
+    this.latestMilestone = bounded;
     if (this.view) {
       void this.view.webview.postMessage({
         type: "milestone",
-        text,
+        text: bounded,
       });
     }
   }
@@ -329,7 +348,9 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       rawMessages.length > this.maxMessages
         ? rawMessages.slice(rawMessages.length - this.maxMessages)
         : rawMessages;
-    const milestone = options.milestone ?? this.latestMilestone;
+    const milestone = this.clampMilestoneText(
+      typeof options.milestone === "string" ? options.milestone : this.latestMilestone
+    );
     const rawStreamText = options.streamText ?? this.streamBuffer;
     const streamText =
       rawStreamText.length > this.maxStreamChars
