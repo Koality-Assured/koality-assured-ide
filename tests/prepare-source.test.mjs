@@ -180,3 +180,84 @@ test("prepareSource builds and overlays extension in non-dry-run mode and skips 
     rmSync(tempTarget, { recursive: true, force: true });
   }
 });
+
+test("prepareSource --check-only does not mutate dirty/untracked files with or without --skip-clone", () => {
+  const tempRoot = mkdtempSync(path.join(os.tmpdir(), "koality-prep-check-repo-"));
+  const tempTarget = mkdtempSync(path.join(os.tmpdir(), "koality-prep-check-target-"));
+  const nonGitTarget = mkdtempSync(path.join(os.tmpdir(), "koality-prep-check-nongit-"));
+
+  try {
+    mkdirSync(path.join(tempRoot, "build"), { recursive: true });
+    writeFileSync(
+      path.join(tempRoot, "build", "upstream.json"),
+      JSON.stringify({ repository: "https://github.com/microsoft/vscode.git", tag: "1.147.0" }),
+      "utf8"
+    );
+
+    const patchDir = path.join(tempRoot, "patches");
+    mkdirSync(patchDir, { recursive: true });
+    writeFileSync(
+      path.join(patchDir, "sample.patch"),
+      [
+        "diff --git a/README.md b/README.md",
+        "index 0000000..1111111 100644",
+        "--- a/README.md",
+        "+++ b/README.md",
+        "@@ -1 +1 @@",
+        "-upstream",
+        "+koality",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    execFileSync("git", ["init"], { cwd: tempTarget, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tempTarget, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: tempTarget, stdio: "ignore" });
+    writeFileSync(path.join(tempTarget, "README.md"), "upstream\n", "utf8");
+    writeFileSync(path.join(tempTarget, "tracked.txt"), "clean\n", "utf8");
+    execFileSync("git", ["add", "README.md", "tracked.txt"], { cwd: tempTarget, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: tempTarget, stdio: "ignore" });
+
+    // Create dirty tracked change and untracked file
+    writeFileSync(path.join(tempTarget, "tracked.txt"), "dirty-uncommitted\n", "utf8");
+    writeFileSync(path.join(tempTarget, "untracked.txt"), "keep-me\n", "utf8");
+
+    assert.throws(
+      () =>
+        prepareSource({
+          repoRoot: tempRoot,
+          repository: "https://github.com/microsoft/vscode.git",
+          tag: "1.147.0",
+          targetDir: nonGitTarget,
+          patchDir,
+          skipClone: false,
+          checkOnly: true,
+          dryRun: false,
+        }),
+      /--check-only specified, but no git repository found/
+    );
+
+    for (const skipClone of [false, true]) {
+      assert.doesNotThrow(() =>
+        prepareSource({
+          repoRoot: tempRoot,
+          repository: "https://github.com/microsoft/vscode.git",
+          tag: "1.147.0",
+          targetDir: tempTarget,
+          patchDir,
+          skipClone,
+          checkOnly: true,
+          dryRun: false,
+        })
+      );
+      assert.equal(readFileSync(path.join(tempTarget, "tracked.txt"), "utf8"), "dirty-uncommitted\n");
+      assert.equal(readFileSync(path.join(tempTarget, "untracked.txt"), "utf8"), "keep-me\n");
+      assert.equal(readFileSync(path.join(tempTarget, "README.md"), "utf8"), "upstream\n");
+    }
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+    rmSync(tempTarget, { recursive: true, force: true });
+    rmSync(nonGitTarget, { recursive: true, force: true });
+  }
+});
