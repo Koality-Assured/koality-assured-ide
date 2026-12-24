@@ -7,6 +7,15 @@ import {
 const MAX_METADATA_STRING_CHARS = 160;
 const MAX_DETAIL_CHARS = 200;
 const MAX_PROVIDERS = 32;
+const MAX_MASKED_TOKEN_CHARS = 32;
+/**
+ * Accepts only properly masked token shapes: a short literal prefix (≤8 token
+ * characters), a homogeneous masked run (≥3 `*`, `.`, or `…`), and a short
+ * literal suffix (≤8 token characters). Anything else is treated as unmasked
+ * and dropped entirely.
+ */
+const MASKED_TOKEN_PATTERN =
+  /^[A-Za-z0-9_.-]{0,8}(?:\*{3,}|\.{3,}|\u2026)[A-Za-z0-9_.-]{0,8}$/;
 
 export interface VaultProviderStatus {
   readonly provider: string;
@@ -36,20 +45,23 @@ export interface VaultAuthStatusSnapshot {
 
 /**
  * Defense in depth for token display: the harness CLI already masks tokens,
- * but any value that does not look masked is treated as sensitive and hidden.
+ * but only values matching a proper masked shape are rendered. Anything that
+ * looks even partially unmasked (including raw secrets that merely end in
+ * dots) is dropped, and no token text is surfaced at all.
  */
 export function sanitizeMaskedToken(value: unknown): string | undefined {
   if (typeof value !== "string") {
     return undefined;
   }
   const trimmed = value.trim();
-  if (trimmed.length === 0 || trimmed === "-") {
+  if (
+    trimmed.length === 0 ||
+    trimmed === "-" ||
+    trimmed.length > MAX_MASKED_TOKEN_CHARS
+  ) {
     return undefined;
   }
-  if (!/(\*{3}|\.{3}|\u2026)/.test(trimmed)) {
-    return "[hidden]";
-  }
-  return trimmed.slice(0, 32);
+  return MASKED_TOKEN_PATTERN.test(trimmed) ? trimmed : undefined;
 }
 
 function asBoundedString(value: unknown): string {

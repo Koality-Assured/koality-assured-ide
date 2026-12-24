@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { get as httpGet } from "node:http";
+import { request as httpRequest } from "node:http";
 import path from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { applyInjectedSecretEnv, buildScrubbedEnv } from "../extensions/koality-assured-core/src/acp/processTree.ts";
-import { activate } from "../extensions/koality-assured-core/src/extension.ts";
+import { activate, deactivate } from "../extensions/koality-assured-core/src/extension.ts";
 import {
   AuthStatusService,
   parseAuthStatusPayload,
@@ -38,15 +38,16 @@ import { StatusBarAlignment, TreeItemCollapsibleState } from "../extensions/koal
 const execFileAsync = promisify(execFile);
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-function requestLoopback(url) {
+function requestVia(url, method = "GET") {
   return new Promise((resolve, reject) => {
-    const req = httpGet(url, (res) => {
+    const req = httpRequest(url, { method }, (res) => {
       const chunks = [];
       res.on("data", (chunk) => chunks.push(chunk));
       res.on("end", () =>
         resolve({
           statusCode: res.statusCode,
           body: Buffer.concat(chunks).toString("utf8"),
+          headers: res.headers,
         })
       );
     });
@@ -55,15 +56,21 @@ function requestLoopback(url) {
   });
 }
 
+function requestLoopback(url) {
+  return requestVia(url, "GET");
+}
+
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function fireCallbackUntilBound(url, attempts = 100) {
+async function fireCallbackUntilBound(url, options = {}) {
+  const method = options.method ?? "GET";
+  const attempts = options.attempts ?? 100;
   let lastError;
   for (let i = 0; i < attempts; i += 1) {
     try {
-      return await requestLoopback(url);
+      return await requestVia(url, method);
     } catch (err) {
       if (err.code !== "ECONNREFUSED") {
         throw err;
@@ -340,14 +347,30 @@ test("parseAuthStatusPayload keeps metadata only and drops raw secret-looking va
   assert.throws(() => parseAuthStatusPayload("nope"));
 });
 
-test("sanitizeMaskedToken hides any value that does not look masked", () => {
-  assert.equal(sanitizeMaskedToken("sk-ant-plaintext-value"), "[hidden]");
+test("sanitizeMaskedToken accepts only proper masked shapes and drops everything else", () => {
+  // Real masked shapes produced by the harness CLI MaskToken.
+  assert.equal(sanitizeMaskedToken("sk-ant-...XYZ9"), "sk-ant-...XYZ9");
   assert.equal(sanitizeMaskedToken("ab...cd"), "ab...cd");
-  assert.equal(sanitizeMaskedToken("sk-...9f2"), "sk-...9f2");
   assert.equal(sanitizeMaskedToken("***"), "***");
-  assert.equal(sanitizeMaskedToken("-"), undefined);
+  assert.equal(sanitizeMaskedToken("abcd1234****wxyz"), "abcd1234****wxyz");
+  assert.equal(sanitizeMaskedToken("  sk-ant-...XYZ9  "), "sk-ant-...XYZ9");
+
+  // Adversarial: raw secrets that merely end or start with dots.
+  assert.equal(sanitizeMaskedToken("sk-live-abc123..."), undefined);
+  assert.equal(sanitizeMaskedToken("...ghp_RAWSECRETVALUE9"), undefined);
+  assert.equal(sanitizeMaskedToken("sk-ant-plaintext-value"), undefined);
+  assert.equal(sanitizeMaskedToken("a".repeat(9) + "...abcd"), undefined); // prefix too long
+  assert.equal(sanitizeMaskedToken("abcd..." + "b".repeat(9)), undefined); // suffix too long
+  assert.equal(sanitizeMaskedToken("x".repeat(32) + "...ab"), undefined); // >32 chars
+  assert.equal(sanitizeMaskedToken("ab.*.cd"), undefined); // heterogeneous mask run
+  assert.equal(sanitizeMaskedToken("ab..cd"), undefined); // mask run too short
+
+  // Degenerate inputs render no token text at all.
   assert.equal(sanitizeMaskedToken(""), undefined);
+  assert.equal(sanitizeMaskedToken("   "), undefined);
+  assert.equal(sanitizeMaskedToken("-"), undefined);
   assert.equal(sanitizeMaskedToken(undefined), undefined);
+  assert.equal(sanitizeMaskedToken(42), undefined);
 });
 
 test("AuthStatusService renders CLI status, CLI absence, CLI failure, and untrusted degradation", async () => {
@@ -540,6 +563,188 @@ test("createCliCompletionDelegate fails closed and never echoes the code when th
   assert.equal(result.via, "none");
   assert.equal(result.detail.includes("authcode-secret-value"), false);
   assert.equal(result.detail.includes("verifier-secret-value"), false);
+});
+
+test("PkceLoopbackFlow accepts only GET/HEAD callbacks and never reads request bodies", async () => {
+  const flow = new PkceLoopbackFlow("anthropic", { port: 8196, timeoutMs: 10_000, openExternal: async () => {} });
+  const capturePromise = flow.start();
+  capturePromise.catch(() => {});
+
+  const post = await fireCallbackUntilBound(
+    `http://127.0.0.1:8196/callback?code=post-code&state=${flow.state}`,
+    { method: "POST" }
+  );
+  assert.equal(post.statusCode, 405);
+  assert.equal(post.headers.allow, "GET, HEAD");
+  assert.ok(post.body.includes("GET requests only"));
+
+  const put = await requestVia(`http://127.0.0.1:8196/callback?code=x&state=${flow.state}`, "PUT");
+  assert.equal(put.statusCode, 405);
+
+  // The 405s did not consume or settle the single-use flow: a GET still works.
+  const get = await requestLoopback(`http://127.0.0.1:8196/callback?code=ok-code&state=${flow.state}`);
+  assert.equal(get.statusCode, 200);
+  const capture = await capturePromise;
+  assert.equal(capture.code, "ok-code");
+
+  const head = await requestLoopback(`http://127.0.0.1:8196/callback?code=late&state=${flow.state}`);
+  assert.equal(head.statusCode, 409);
+  await flow.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// End-to-end: login populates the default in-memory injection and the ACP
+// host child process receives the credential.
+// ---------------------------------------------------------------------------
+
+function createTrustedAgentFirstMockVscode(options = {}) {
+  const registeredCommands = new Map();
+  const registeredTreeProviders = new Map();
+  const statusBarItems = [];
+  const openedUrls = [];
+  const warnings = [];
+
+  class MockEventEmitter {
+    #listeners = new Set();
+    event = (listener) => {
+      this.#listeners.add(listener);
+      return { dispose: () => this.#listeners.delete(listener) };
+    };
+    fire(data) {
+      for (const listener of this.#listeners) listener(data);
+    }
+    dispose() {
+      this.#listeners.clear();
+    }
+  }
+
+  const api = {
+    window: {
+      registerWebviewViewProvider: () => ({ dispose: () => {} }),
+      registerTreeDataProvider: (viewId, provider) => {
+        registeredTreeProviders.set(viewId, provider);
+        return { dispose: () => registeredTreeProviders.delete(viewId) };
+      },
+      createStatusBarItem: () => {
+        const item = {
+          text: "",
+          tooltip: undefined,
+          command: undefined,
+          name: undefined,
+          show() {},
+          hide() {},
+          dispose() {},
+        };
+        statusBarItems.push(item);
+        return item;
+      },
+      showInformationMessage: async () => undefined,
+      showWarningMessage: async (message) => {
+        warnings.push(message);
+        return undefined;
+      },
+      showQuickPick: async (items) => items[0],
+    },
+    commands: {
+      registerCommand: (command, callback) => {
+        registeredCommands.set(command, callback);
+        return { dispose: () => registeredCommands.delete(command) };
+      },
+      executeCommand: async (command, ...args) => registeredCommands.get(command)?.(...args),
+    },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: repoRoot } }],
+      getConfiguration() {
+        return {
+          get: (_key, defaultValue) => defaultValue,
+          inspect: () => undefined,
+        };
+      },
+    },
+    Uri: {
+      parse: (value) => ({
+        toString: () => value,
+        scheme: value.startsWith("https") ? "https" : "http",
+      }),
+    },
+    env: {
+      openExternal: async (uri) => {
+        const url = uri.toString();
+        openedUrls.push(url);
+        const state = new URL(url).searchParams.get("state");
+        // Fire the callback out-of-band: login must not deadlock on its own
+        // browser-open step.
+        void (async () => {
+          await delay(30);
+          try {
+            await requestLoopback(
+              `http://127.0.0.1:${options.loopbackPort}/callback?code=e2e-code-123&state=${state}`
+            );
+          } catch {
+            // Login will fail on its own timeout if the callback never lands.
+          }
+        })();
+        return true;
+      },
+    },
+    EventEmitter: MockEventEmitter,
+    ThemeColor: class {},
+    ThemeIcon: class {
+      constructor(id) {
+        this.id = id;
+      }
+    },
+    TreeItem: class {},
+    TreeItemCollapsibleState,
+    StatusBarAlignment,
+  };
+
+  return { api, registeredCommands, registeredTreeProviders, openedUrls, warnings };
+}
+
+test("login feeds the default in-memory injection and the ACP host child receives the credential", async () => {
+  const loopbackPort = 8197;
+  const { api, registeredCommands } = createTrustedAgentFirstMockVscode({ loopbackPort });
+  const context = { subscriptions: [] };
+
+  const ext = await activate(context, api, {
+    enableSessionSync: false,
+    enableSpokeDiscovery: false,
+    acpBinaryPath: process.execPath,
+    acpBinaryArgs: [path.join(repoRoot, "tests", "fixtures", "env-probe-agent.mjs")],
+    spokeBinaryPath: process.execPath,
+    spokeCliArgsPrefix: ["-e", "process.exit(0)"],
+    vaultLoopbackPort: loopbackPort,
+  });
+
+  const expectedToken = "sk-ant-oauth-e2e-code-123";
+  assert.equal(ext.vaultProxy.hasCredentials(), false, "no manual seeding before login");
+
+  const before = (await execFileAsync("git", ["status", "--porcelain"], { cwd: repoRoot, shell: false })).stdout;
+  const result = await registeredCommands.get("koality.vaultSignIn")("anthropic");
+  assert.equal(result.ok, true);
+  assert.equal(result.provider, "anthropic");
+
+  // The login exchange itself populated the in-memory proxy: no test seeding.
+  assert.equal(ext.vaultProxy.hasCredentials(), true);
+  assert.deepEqual(ext.vaultProxy.getInjectedEntries(), {
+    ANTHROPIC_API_KEY: expectedToken,
+  });
+
+  // The ACP host child process receives the injected env var: the env-probe
+  // agent echoes its own process.env.ANTHROPIC_API_KEY through the ACP
+  // initialize result.
+  await ext.ensureAgentHost();
+  assert.equal(ext.initializeResult?.envProbe, expectedToken);
+
+  // Zero-disk invariant across the whole login -> spawn flow.
+  const after = (await execFileAsync("git", ["status", "--porcelain"], { cwd: repoRoot, shell: false })).stdout;
+  assert.equal(after, before);
+  assert.equal(after.includes(expectedToken), false);
+
+  await deactivate();
+  assert.equal(ext.vaultProxy.hasCredentials(), false, "deactivate clears in-memory secrets");
 });
 
 test("VaultLoginService completes a login end-to-end without leaking the code", async () => {

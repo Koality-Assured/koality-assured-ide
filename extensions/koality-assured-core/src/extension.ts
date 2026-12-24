@@ -25,6 +25,7 @@ import {
 import type { VaultLoginResult } from "./vault/vaultLoginService.ts";
 import {
   planVaultExecSpawn,
+  providerInjectionKeys,
   VaultProxyService,
 } from "./vault/vaultProxyService.ts";
 import type {
@@ -85,6 +86,7 @@ export interface ActivateOptions {
   readonly enableSessionSync?: boolean;
   readonly cancelGraceTimeoutMs?: number;
   readonly maxAssistantTurnChars?: number;
+  readonly vaultLoopbackPort?: number;
 }
 
 export interface ActivatedExtension {
@@ -100,6 +102,7 @@ export interface ActivatedExtension {
   readonly worktreeDiscovery: WorktreeDiscoveryService;
   readonly agentHost?: HarnessAgentHostService;
   readonly agentCapabilities?: AcpAgentCapabilities;
+  readonly initializeResult?: Record<string, unknown>;
   ensureAgentHost(): Promise<HarnessAgentHostService>;
   getActiveSessionId(): string | null;
   setActiveSessionId(sessionId: string | null): void;
@@ -447,8 +450,31 @@ export async function activate(
       vaultCliRunner.resolveBinaryPath();
     },
     redact: (text: string) => vaultProxy.redact(text),
+    ...(options.vaultLoopbackPort !== undefined
+      ? { port: options.vaultLoopbackPort }
+      : {}),
     onEvent: (message: string) => {
       chatViewProvider.postMilestone(vaultProxy.redact(message));
+    },
+    onLoginSuccess: (event) => {
+      // Default in-memory injection: the derived access token from the login
+      // exchange is populated into the proxy at login time so subsequent ACP
+      // host and CLI child spawns receive it without any disk persistence.
+      if (currentVaultInjectionMode === "off") {
+        return;
+      }
+      const [envKey] = providerInjectionKeys(event.provider);
+      if (!envKey) {
+        return;
+      }
+      vaultProxy.setInMemoryCredentials({ [envKey]: event.accessToken });
+      const injected =
+        currentVaultInjectionMode === "in-memory" || currentVaultInjectionMode === "cli-exec";
+      chatViewProvider.postMilestone(
+        injected
+          ? `Sign-in for ${event.provider} completed; the harness CLI vault holds the credential and agent child processes receive it in memory.`
+          : `Sign-in for ${event.provider} completed; the credential is held by the harness CLI vault.`
+      );
     },
   });
 
@@ -485,6 +511,7 @@ export async function activate(
   let startingHost: HarnessAgentHostService | undefined;
   let agentHostInitPromise: Promise<HarnessAgentHostService> | undefined;
   let agentCapabilities: AcpAgentCapabilities | undefined;
+  let lastInitializeResult: Record<string, unknown> | undefined;
   let acpSessionId: string | undefined;
   let replayingLoadSessionId: string | undefined;
   let replayLoadToChat = false;
@@ -703,6 +730,7 @@ export async function activate(
     if (agentHost === hostToStop) {
       agentHost = undefined;
       agentCapabilities = undefined;
+      lastInitializeResult = undefined;
       acpSessionId = undefined;
     }
     if (startingHost === hostToStop) {
@@ -809,6 +837,7 @@ export async function activate(
         if (agentHost === host) {
           agentHost = undefined;
           agentCapabilities = undefined;
+          lastInitializeResult = undefined;
           acpSessionId = undefined;
           if (activeTurn) {
             if (activeTurn.cancelGraceTimer !== undefined) {
@@ -841,6 +870,7 @@ export async function activate(
         }
 
         agentCapabilities = initResult.agentCapabilities;
+        lastInitializeResult = initResult as unknown as Record<string, unknown>;
         agentHost = host;
         return host;
       } catch (err) {
@@ -1850,6 +1880,9 @@ export async function activate(
     },
     get agentCapabilities(): AcpAgentCapabilities | undefined {
       return agentCapabilities;
+    },
+    get initializeResult(): Record<string, unknown> | undefined {
+      return lastInitializeResult;
     },
     ensureAgentHost,
     getActiveSessionId: () => sessionSync.getActiveSessionId(),

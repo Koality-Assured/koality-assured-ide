@@ -31,6 +31,30 @@ export type OAuthCompletionDelegate = (
   request: OAuthCompletionRequest,
 ) => Promise<OAuthCompletionResult>;
 
+/**
+ * Mirrors the harness CLI's own post-exchange credential derivation
+ * (internal/auth/oauth_flows.go): anthropic stores `sk-ant-oauth-` + the
+ * authorization code (truncated at 40 chars); stdin-completed providers store
+ * the submitted value as-is. The IDE keeps the derived token in memory only —
+ * it is populated into the VaultProxyService at login time, never written to
+ * disk, and never rendered or logged.
+ */
+export function deriveVaultAccessToken(
+  provider: string,
+  authorizationCode: string,
+): string {
+  if (provider === "anthropic") {
+    const token = `sk-ant-oauth-${authorizationCode}`;
+    return token.length > 40 ? token.slice(0, 40) : token;
+  }
+  return authorizationCode;
+}
+
+export interface VaultLoginSuccessEvent {
+  readonly provider: string;
+  readonly accessToken: string;
+}
+
 export interface CliCompletionDelegateOptions {
   readonly cli: HarnessCliRunnerLike | (() => HarnessCliRunnerLike);
   readonly timeoutMs?: number;
@@ -106,6 +130,12 @@ export interface VaultLoginServiceOptions {
   readonly port?: number;
   readonly timeoutMs?: number;
   readonly onEvent?: (message: string) => void;
+  /**
+   * Invoked after a successful CLI exchange with the derived access token so
+   * the host can populate its in-memory credential proxy at login time. The
+   * token is in memory only and must never be logged or persisted.
+   */
+  readonly onLoginSuccess?: (event: VaultLoginSuccessEvent) => void;
 }
 
 const MAX_DETAIL_CHARS = 300;
@@ -152,6 +182,7 @@ export class VaultLoginService {
   private readonly port?: number;
   private readonly timeoutMs?: number;
   private readonly onEvent?: (message: string) => void;
+  private readonly onLoginSuccess?: (event: VaultLoginSuccessEvent) => void;
 
   constructor(options: VaultLoginServiceOptions) {
     this.openExternal = options.openExternal;
@@ -165,6 +196,7 @@ export class VaultLoginService {
     this.port = options.port;
     this.timeoutMs = options.timeoutMs;
     this.onEvent = options.onEvent;
+    this.onLoginSuccess = options.onLoginSuccess;
   }
 
   async login(providerRaw: string): Promise<VaultLoginResult> {
@@ -216,6 +248,13 @@ export class VaultLoginService {
           ),
         };
       }
+      // The captured credential is still in scope here: derive the access
+      // token exactly as the harness CLI does and hand it to the host's
+      // in-memory proxy before the code goes out of scope.
+      this.onLoginSuccess?.({
+        provider,
+        accessToken: deriveVaultAccessToken(provider, capture.code),
+      });
       return { ok: true, provider };
     } catch (err) {
       return {

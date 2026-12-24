@@ -166,7 +166,9 @@ export interface PkceLoopbackFlowOptions {
  * - the lifetime is bounded by an explicit timeout, cancellation, or capture,
  *   and the server is always shut down afterwards;
  * - the authorization code is never echoed into HTML responses, events, or
- *   error messages.
+ *   error messages;
+ * - only GET/HEAD requests are accepted (405 otherwise) and request bodies are
+ *   never read — the callback contract is the bounded URL query string alone.
  */
 export class PkceLoopbackFlow {
   readonly provider: string;
@@ -325,6 +327,13 @@ export class PkceLoopbackFlow {
   }
 
   private handleRequest(req: IncomingMessage, res: ServerResponse): void {
+    // Only GET (and HEAD) callbacks are accepted. Request bodies are never
+    // read; the callback contract is the bounded URL query string alone.
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.setHeader("Allow", "GET, HEAD");
+      this.respondHtml(res, 405, "Method not allowed", "The OAuth callback endpoint accepts GET requests only; request bodies are not read.");
+      return;
+    }
     const rawUrl = req.url ?? "/";
     if (rawUrl.length > MAX_CALLBACK_QUERY_CHARS) {
       this.respondHtml(res, 400, "Authentication callback rejected", "Callback request was too large.");
