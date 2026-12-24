@@ -41,6 +41,17 @@ export interface WorktreeViewProviderOptions {
   readonly mainWorkspaceName?: string;
 }
 
+const MAX_TREE_LABEL_CHARS = 96;
+const LABEL_TRUNCATION_MARKER = "...";
+
+function clampTreeLabel(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length <= MAX_TREE_LABEL_CHARS) {
+    return trimmed;
+  }
+  return `${trimmed.slice(0, MAX_TREE_LABEL_CHARS - LABEL_TRUNCATION_MARKER.length)}${LABEL_TRUNCATION_MARKER}`;
+}
+
 /**
  * "Workspaces & Agent Claims" drawer: a main workspace entry plus one entry
  * per active agent worktree (branch, claim holder, claim age, staleness),
@@ -116,7 +127,7 @@ export class WorktreeViewProvider implements TreeDataProvider<WorktreeTreeNode>,
 
     if (element.kind === "workspace") {
       const ws = element.workspace;
-      const item = new this.vscode.TreeItem(ws.name, collapsibleExpanded);
+      const item = new this.vscode.TreeItem(clampTreeLabel(ws.name), collapsibleExpanded);
       item.id = `workspace:${ws.slug ?? ws.name}`;
       item.description = ws.branch ? `${ws.branch} · main workspace` : "main workspace";
       item.tooltip = [
@@ -138,7 +149,7 @@ export class WorktreeViewProvider implements TreeDataProvider<WorktreeTreeNode>,
       const match = this.contention.find((entry) => entry.worktreeSlug === wt.slug);
       const contended = match !== undefined;
       const state = wt.claims.length > 0 ? collapsibleExpanded : collapsibleNone;
-      const item = new this.vscode.TreeItem(wt.slug, state);
+      const item = new this.vscode.TreeItem(clampTreeLabel(wt.slug), state);
       item.id = `worktree:${wt.slug}`;
       item.description = [
         wt.active ? `${wt.branch} · active` : wt.branch,
@@ -167,7 +178,7 @@ export class WorktreeViewProvider implements TreeDataProvider<WorktreeTreeNode>,
     }
 
     const claim = element.claim;
-    const item = new this.vscode.TreeItem(claim.area, collapsibleNone);
+    const item = new this.vscode.TreeItem(clampTreeLabel(claim.area), collapsibleNone);
     item.id = `claim:${element.worktreeSlug}:${claim.area}`;
     if (claim.isStale) {
       item.description =

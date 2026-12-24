@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import process from "node:process";
 import { promisify } from "node:util";
 import { buildScrubbedEnv, isUncPath, resolveSafeBinaryPath } from "../acp/processTree.ts";
 
@@ -49,6 +50,46 @@ function nowIso(): string {
 function defaultBranchName(slug: string): string {
   const today = new Date().toISOString().slice(0, 10);
   return `agent/${today}-${slug}`;
+}
+
+function canonicalKey(targetPath: string): string {
+  const stripped = targetPath.length > 1 ? targetPath.replace(/[\\/]+$/, "") : targetPath;
+  return process.platform === "win32" ? stripped.toLowerCase() : stripped;
+}
+
+function isPhysicallyWithin(child: string, parent: string): boolean {
+  const childKey = canonicalKey(child);
+  const parentKey = canonicalKey(parent);
+  if (childKey.length === 0 || parentKey.length === 0) {
+    return false;
+  }
+  if (childKey === parentKey) {
+    return true;
+  }
+  return childKey.startsWith(`${parentKey}${path.sep}`);
+}
+
+/**
+ * Resolves the deepest existing ancestor of `target` to its physical
+ * (realpath) location so junctions, symlinks, and `..` hops are detected
+ * even when the final path does not exist yet.
+ */
+function deepestExistingPhysical(target: string): string {
+  let current = target;
+  for (;;) {
+    if (existsSync(current)) {
+      try {
+        return realpathSync(current);
+      } catch {
+        return current;
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return current;
+    }
+    current = parent;
+  }
 }
 
 interface CliClaimJson {
@@ -146,6 +187,37 @@ export async function spawnAgentTask(options: AgentTaskSpawnOptions): Promise<Ag
   const worktreesDir = path.join(resolvedRoot, "scratch", "worktrees");
   const targetPath = path.join(worktreesDir, slug);
   const claimFilePath = path.join(worktreesDir, `${slug}.claim.json`);
+
+  // Physical containment hardening (fail closed, no partial writes): a
+  // junction, symlink, or `..` hop under scratch/worktrees must never let
+  // the fallback create worktrees or write claim manifests outside the
+  // workspace root. Mirrors the virtual document provider's discipline
+  // (lexical check + physical realpath of the deepest existing ancestor,
+  // case-folded on Windows).
+  let rootPhysical: string;
+  try {
+    rootPhysical = realpathSync(resolvedRoot);
+  } catch {
+    throw new Error(
+      `Isolated worktree spawn aborted: workspace root "${resolvedRoot}" could not be physically resolved; refusing to create worktrees or write claim manifests.`,
+    );
+  }
+  const ensureInsideWorkspaceRoot = (candidate: string, label: string): void => {
+    const physical = deepestExistingPhysical(candidate);
+    if (!isPhysicallyWithin(physical, rootPhysical)) {
+      throw new Error(
+        `Isolated worktree spawn aborted: ${label} resolves to "${physical}", outside the workspace root; refusing to create worktrees or write claim manifests.`,
+      );
+    }
+  };
+  ensureInsideWorkspaceRoot(worktreesDir, "the scratch/worktrees root");
+  ensureInsideWorkspaceRoot(targetPath, `the worktree directory for slug '${slug}'`);
+  ensureInsideWorkspaceRoot(claimFilePath, `the claim manifest for slug '${slug}'`);
+  if (!isPhysicallyWithin(targetPath, worktreesDir)) {
+    throw new Error(
+      `Isolated worktree spawn aborted: the worktree directory for slug '${slug}' escapes scratch/worktrees; refusing to create worktrees or write claim manifests.`,
+    );
+  }
 
   if (existsSync(targetPath)) {
     throw new Error(`worktree directory already exists: ${targetPath}`);

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -29,10 +31,24 @@ import {
   WorktreeDocumentService,
 } from "../extensions/koality-assured-core/src/worktrees/worktreeDocumentProvider.ts";
 import { WorktreeViewProvider } from "../extensions/koality-assured-core/src/views/worktreeViewProvider.ts";
+import { WorktreeDiscoveryService } from "../extensions/koality-assured-core/src/spokes/worktreeDiscoveryService.ts";
 import { TreeItemCollapsibleState } from "../extensions/koality-assured-core/src/vscodeApi.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const mockCliPath = path.join(repoRoot, "tests", "fixtures", "mock-harness-cli.mjs");
+
+async function waitForCondition(predicate, timeoutMs, message) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (predicate()) {
+      return;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(message ?? `Condition not met within ${timeoutMs}ms`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
 
 function createWorktreeMockVscode(options = {}) {
   const isTrusted = options.isTrusted ?? true;
@@ -1032,4 +1048,254 @@ test("koality.openWorktreeFile quick-picks agent worktrees and root files when i
   assert.ok(ext.worktreeViewProvider.getMainWorkspace());
 
   await deactivate();
+});
+
+test("spawnAgentTask fallback fails closed when scratch/worktrees is a junction outside the workspace root", async () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "koality-wt-junction-"));
+  try {
+    const repoDir = path.join(tempDir, "main-repo");
+    mkdirSync(repoDir, { recursive: true });
+
+    const runGit = (args, cwd = repoDir) =>
+      execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+
+    runGit(["init", "-b", "main"]);
+    runGit(["config", "user.name", "Test User"]);
+    runGit(["config", "user.email", "test@example.com"]);
+    writeFileSync(path.join(repoDir, "README.md"), "# main\n", "utf8");
+    runGit(["add", "README.md"]);
+    runGit(["commit", "-m", "chore: init"]);
+
+    const outsideDir = path.join(tempDir, "outside-vault");
+    mkdirSync(outsideDir, { recursive: true });
+    const sentinelPath = path.join(outsideDir, "sentinel.txt");
+    writeFileSync(sentinelPath, "do-not-touch\n", "utf8");
+
+    // Junction scratch/worktrees -> outside the workspace root.
+    mkdirSync(path.join(repoDir, "scratch"), { recursive: true });
+    symlinkSync(outsideDir, path.join(repoDir, "scratch", "worktrees"), "junction");
+
+    // 1. Demonstrated denial: the fallback must not create the worktree or
+    //    write the claim manifest through the junction.
+    await assert.rejects(
+      () =>
+        spawnAgentTask({
+          workspaceRoot: repoDir,
+          slug: "victim",
+          areas: ["docs"],
+          agent: "koality-ide",
+          harnessBinaryPath: "nonexistent-harness-xyz",
+          gitBinaryPath: "git",
+        }),
+      (err) => /outside the workspace root/.test(err.message),
+    );
+
+    assert.deepEqual(readdirSync(outsideDir), ["sentinel.txt"]);
+    assert.equal(existsSync(path.join(outsideDir, "victim")), false);
+    assert.equal(existsSync(path.join(outsideDir, "victim.claim.json")), false);
+    assert.equal(readFileSync(sentinelPath, "utf8"), "do-not-touch\n");
+
+    // 2. `..`-containing slug is rejected and nothing is written anywhere.
+    await assert.rejects(
+      () =>
+        spawnAgentTask({
+          workspaceRoot: repoDir,
+          slug: "../victim",
+          areas: ["docs"],
+          harnessBinaryPath: "nonexistent-harness-xyz",
+        }),
+      /kebab-case/,
+    );
+    assert.deepEqual(readdirSync(outsideDir), ["sentinel.txt"]);
+
+    // 3. Normal path (no junction) still creates the worktree + claim.
+    const plainScratch = path.join(repoDir, "scratch");
+    rmSync(path.join(plainScratch, "worktrees"), { recursive: true, force: true });
+    const ok = await spawnAgentTask({
+      workspaceRoot: repoDir,
+      slug: "normal-task",
+      areas: ["docs"],
+      agent: "koality-ide",
+      harnessBinaryPath: "nonexistent-harness-xyz",
+      gitBinaryPath: "git",
+    });
+    assert.equal(ok.mode, "local-fallback");
+    assert.equal(
+      existsSync(path.join(repoDir, "scratch", "worktrees", "normal-task.claim.json")),
+      true,
+    );
+    assert.equal(existsSync(path.join(outsideDir, "normal-task")), false);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
+test("claim metadata is bounded: area caps, area truncation, oversized-file skip, and clamped tree labels", async () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "koality-wt-bounds-"));
+  try {
+    const claimsDir = path.join(tempDir, ".git", "worktree-claims");
+    mkdirSync(claimsDir, { recursive: true });
+    const nowIso = new Date().toISOString();
+
+    const manyAreas = Array.from(
+      { length: 80 },
+      (_, index) => `area-${String(index).padStart(2, "0")}-${"x".repeat(600)}`,
+    );
+    writeFileSync(
+      path.join(claimsDir, "big-areas.json"),
+      JSON.stringify({
+        slug: "big-areas",
+        branch: "feat/big-areas",
+        agent: "agent-big",
+        created_at: nowIso,
+        areas: manyAreas,
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(claimsDir, "huge-file.json"),
+      JSON.stringify({ slug: "huge-file", padding: "y".repeat(300 * 1024) }),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(claimsDir, "normal.json"),
+      JSON.stringify({
+        slug: "normal",
+        branch: "feat/normal",
+        agent: "agent-normal",
+        created_at: nowIso,
+        areas: ["docs"],
+      }),
+      "utf8",
+    );
+
+    const discovery = new WorktreeDiscoveryService({
+      harnessBinaryPath: "nonexistent-harness-xyz",
+    });
+    const result = await discovery.discover(tempDir);
+    assert.equal(result.isGitRepo, false);
+
+    const bigClaim = result.claimReport.claims.find((claim) => claim.slug === "big-areas");
+    assert.ok(bigClaim);
+    assert.equal(bigClaim.areas.length, 64, "areas per claim must be capped at 64");
+    assert.equal(bigClaim.areas[0].length, 512, "each area must be truncated to 512 chars");
+    assert.ok(bigClaim.areas[0].endsWith("...[truncated]"));
+
+    const normalClaim = result.claimReport.claims.find((claim) => claim.slug === "normal");
+    assert.ok(normalClaim);
+    assert.deepEqual(normalClaim.areas, ["docs"], "normal claims are unaffected");
+
+    assert.equal(
+      result.claimReport.claims.some((claim) => claim.slug === "huge-file"),
+      false,
+      "oversized claim files are skipped entirely",
+    );
+    assert.ok(
+      result.claimReport.warnings.some((warning) =>
+        warning.includes("Oversized claim file 'huge-file.json'"),
+      ),
+    );
+
+    // Drawer labels are clamped even when metadata arrives pre-bounded.
+    const mock = createDocumentServiceMock();
+    const view = new WorktreeViewProvider(
+      mock,
+      [
+        {
+          slug: "s".repeat(500),
+          branch: "feat/bounds",
+          path: "/tmp/wt/bounds",
+          active: false,
+          claims: [{ area: "z".repeat(5000), owner: "agent-bounds", status: "active" }],
+        },
+      ],
+      { mainWorkspaceName: "Main Workspace" },
+    );
+    const wtNode = view.getChildren()[0];
+    const wtItem = view.getTreeItem(wtNode);
+    assert.equal(wtItem.label.length, 96);
+    assert.ok(wtItem.label.endsWith("..."));
+    const claimNode = view.getChildren(wtNode)[0];
+    const claimItem = view.getTreeItem(claimNode);
+    assert.equal(claimItem.label.length, 96);
+    assert.ok(claimItem.label.endsWith("..."));
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
+test("WorktreeClaimWatcher re-registers after watched-directory removal and recreation within bounded retries", async () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "koality-wt-recover-"));
+  try {
+    const claimsDir = path.join(tempDir, "claims");
+    mkdirSync(claimsDir, { recursive: true });
+
+    let changes = 0;
+    const watcher = new WorktreeClaimWatcher({
+      claimDirs: [claimsDir],
+      onChange: () => {
+        changes += 1;
+      },
+      debounceMs: 20,
+      restartBackoffMs: 40,
+      maxRestartAttempts: 6,
+    });
+    watcher.start();
+
+    writeFileSync(path.join(claimsDir, "a.claim.json"), "{}", "utf8");
+    await waitForCondition(() => changes >= 1, 2000, "initial claim write did not fire a change");
+    const baseline = changes;
+
+    // Remove and recreate the watched directory, then write a new claim.
+    rmSync(claimsDir, { recursive: true, force: true });
+    mkdirSync(claimsDir, { recursive: true });
+    writeFileSync(path.join(claimsDir, "b.claim.json"), "{}", "utf8");
+
+    await waitForCondition(
+      () => changes > baseline,
+      4000,
+      "watcher did not recover after watched-directory removal within bounded retries",
+    );
+    assert.deepEqual(watcher.getDegradedDirs(), [], "successful recovery must reset degradation");
+
+    watcher.dispose();
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
+test("WorktreeClaimWatcher gives up with documented degradation after the bounded retries", async () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "koality-wt-degrade-"));
+  try {
+    const claimsDir = path.join(tempDir, "claims");
+    mkdirSync(claimsDir, { recursive: true });
+
+    let changes = 0;
+    const watcher = new WorktreeClaimWatcher({
+      claimDirs: [claimsDir],
+      onChange: () => {
+        changes += 1;
+      },
+      debounceMs: 10,
+      restartBackoffMs: 20,
+      maxRestartAttempts: 1,
+    });
+    watcher.start();
+
+    // Remove the directory without recreating it: the bounded chain must
+    // exhaust and surface degradation instead of retrying forever.
+    rmSync(claimsDir, { recursive: true, force: true });
+    await waitForCondition(
+      () => watcher.getDegradedDirs().includes(claimsDir),
+      3000,
+      "watcher did not surface degradation after bounded retries",
+    );
+    const changesAtDegrade = changes;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(changes, changesAtDegrade, "degraded watcher must stay inert");
+
+    watcher.dispose();
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
 });

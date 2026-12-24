@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
@@ -18,6 +18,10 @@ const execFileAsync = promisify(execFile);
 
 const DEFAULT_STALE_THRESHOLD_HOURS = 24;
 const MAX_CLI_BUFFER_BYTES = 4 * 1024 * 1024;
+const MAX_CLAIM_FILE_BYTES = 256 * 1024;
+const MAX_AREAS_PER_CLAIM = 64;
+const MAX_AREA_LENGTH = 512;
+const AREA_TRUNCATION_MARKER = "...[truncated]";
 
 export interface WorktreeDiscoveryServiceOptions {
   readonly gitBinaryPath?: string;
@@ -58,23 +62,32 @@ function stripBranchRefPrefix(branch: string): string {
   return branch.startsWith("refs/heads/") ? branch.slice("refs/heads/".length) : branch;
 }
 
+function truncateArea(area: string): string {
+  if (area.length <= MAX_AREA_LENGTH) {
+    return area;
+  }
+  return `${area.slice(0, MAX_AREA_LENGTH - AREA_TRUNCATION_MARKER.length)}${AREA_TRUNCATION_MARKER}`;
+}
+
 function parseAreasField(raw: Record<string, unknown>): readonly string[] {
+  let areas: string[];
   if (Array.isArray(raw.areas)) {
-    return raw.areas
+    areas = raw.areas
       .filter((item): item is string => typeof item === "string")
-      .map((item) => item.trim())
+      .map((item) => truncateArea(item.trim()))
       .filter((item) => item.length > 0);
-  }
-  if (typeof raw.areas === "string" && raw.areas.trim().length > 0) {
-    return raw.areas
+  } else if (typeof raw.areas === "string" && raw.areas.trim().length > 0) {
+    areas = raw.areas
       .split(",")
-      .map((item) => item.trim())
+      .map((item) => truncateArea(item.trim()))
       .filter((item) => item.length > 0);
+  } else if (typeof raw.area === "string" && raw.area.trim().length > 0) {
+    areas = [truncateArea(raw.area.trim())];
+  } else {
+    return [];
   }
-  if (typeof raw.area === "string" && raw.area.trim().length > 0) {
-    return [raw.area.trim()];
-  }
-  return [];
+  // Cap the number of areas per claim; oversized claims ignore the rest.
+  return areas.slice(0, MAX_AREAS_PER_CLAIM);
 }
 
 function canonicalizeForCompare(targetPath: string): string {
@@ -617,6 +630,15 @@ export class WorktreeDiscoveryService {
           ? fileName.slice(0, -".claim.json".length)
           : fileName.slice(0, -".json".length);
         try {
+          // Bounded claim metadata: skip oversized claim files entirely
+          // with a degraded marker instead of reading them in full.
+          const fileInfo = await stat(filePath);
+          if (fileInfo.size > MAX_CLAIM_FILE_BYTES) {
+            warnings.push(
+              `Oversized claim file '${fileName}' (${fileInfo.size} bytes exceeds the ${MAX_CLAIM_FILE_BYTES} byte limit); skipped.`,
+            );
+            continue;
+          }
           const text = await readFile(filePath, "utf8");
           const parsed = JSON.parse(text) as unknown;
           if (!isPlainObject(parsed)) {
