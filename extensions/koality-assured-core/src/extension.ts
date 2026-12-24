@@ -450,6 +450,7 @@ export async function activate(
       vaultCliRunner.resolveBinaryPath();
     },
     redact: (text: string) => vaultProxy.redact(text),
+    statusProvider: async () => authStatusService.getStatus(isWorkspaceTrusted()),
     ...(options.vaultLoopbackPort !== undefined
       ? { port: options.vaultLoopbackPort }
       : {}),
@@ -472,7 +473,7 @@ export async function activate(
         currentVaultInjectionMode === "in-memory" || currentVaultInjectionMode === "cli-exec";
       chatViewProvider.postMilestone(
         injected
-          ? `Sign-in for ${event.provider} completed; the harness CLI vault holds the credential and agent child processes receive it in memory.`
+          ? `Sign-in for ${event.provider} completed and ${event.verification === "verified" ? "verified against the harness CLI vault" : "not verifiable against the harness CLI vault"}; agent child processes receive the credential in memory.`
           : `Sign-in for ${event.provider} completed; the credential is held by the harness CLI vault.`
       );
     },
@@ -1642,9 +1643,11 @@ export async function activate(
         chatViewProvider.postMilestone(`Starting PKCE sign-in for ${provider}...`);
         const result = await vaultLoginService.login(provider);
         if (result.ok) {
-          chatViewProvider.postMilestone(
-            `Sign-in for ${provider} completed; credentials are held by the harness CLI vault.`
-          );
+          if (result.injected === false) {
+            chatViewProvider.postMilestone(
+              `Sign-in for ${provider} completed; the IDE did not inject credentials because the harness CLI vault holds a different value for this provider.`
+            );
+          }
           await vscode.commands.executeCommand("koality.vaultRefresh");
         } else {
           const detail = result.detail ?? result.reason ?? "unknown failure";

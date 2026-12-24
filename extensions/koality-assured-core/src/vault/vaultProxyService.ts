@@ -8,6 +8,41 @@ const MIN_REDACT_VALUE_CHARS = 8;
 const MAX_SECRET_VALUE_CHARS = 4096;
 const MAX_REDACT_TEXT_CHARS = 1_000_000;
 
+/**
+ * Credential-shaped token patterns scrubbed from diagnostics on top of known
+ * values. The length floors keep legitimately masked display values (for
+ * example `sk-ant-...XYZ9`) intact while catching raw token leaks.
+ */
+const CREDENTIAL_SHAPE_PATTERNS: readonly RegExp[] = [
+  /\bsk-ant-[A-Za-z0-9_.-]{8,}\b/g,
+  /\bya29\.[A-Za-z0-9_.-]{8,}\b/g,
+];
+
+/**
+ * Scrubs credential-shaped values generically from any text bound for logs,
+ * milestones, or error detail: every explicitly supplied value (for example
+ * the submitted authorization code) plus raw token shapes. Known proxy values
+ * are scrubbed separately by `VaultProxyService.redact`.
+ */
+export function redactCredentialShapes(
+  text: string,
+  extraValues: readonly string[] = [],
+): string {
+  if (typeof text !== "string" || text.length === 0) {
+    return "";
+  }
+  let safe = text.length > MAX_REDACT_TEXT_CHARS ? text.slice(0, MAX_REDACT_TEXT_CHARS) : text;
+  for (const value of extraValues) {
+    if (typeof value === "string" && value.length >= MIN_REDACT_VALUE_CHARS) {
+      safe = safe.split(value).join(REDACTED_MARKER);
+    }
+  }
+  for (const pattern of CREDENTIAL_SHAPE_PATTERNS) {
+    safe = safe.replace(pattern, REDACTED_MARKER);
+  }
+  return safe;
+}
+
 /** Env vars the harness CLI maps per provider (mirrors its ProviderEnvVars). */
 const PROVIDER_ENV_KEYS: Readonly<Record<string, readonly string[]>> = {
   anthropic: ["ANTHROPIC_API_KEY"],

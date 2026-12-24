@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { request as httpRequest } from "node:http";
+import os from "node:os";
 import path from "node:path";
+import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -27,9 +30,11 @@ import {
   PKCE_PROVIDER_DESCRIPTORS,
   PkceLoopbackFlow,
 } from "../extensions/koality-assured-core/src/vault/pkceFlow.ts";
-import { planVaultExecSpawn, VaultProxyService } from "../extensions/koality-assured-core/src/vault/vaultProxyService.ts";
+import { planVaultExecSpawn, redactCredentialShapes, VaultProxyService } from "../extensions/koality-assured-core/src/vault/vaultProxyService.ts";
 import {
   createCliCompletionDelegate,
+  injectedCredentialFor,
+  maskToken,
   VaultLoginService,
 } from "../extensions/koality-assured-core/src/vault/vaultLoginService.ts";
 import { VaultViewProvider } from "../extensions/koality-assured-core/src/views/vaultViewProvider.ts";
@@ -668,7 +673,7 @@ function createTrustedAgentFirstMockVscode(options = {}) {
         scheme: value.startsWith("https") ? "https" : "http",
       }),
     },
-    env: {
+      env: {
       openExternal: async (uri) => {
         const url = uri.toString();
         openedUrls.push(url);
@@ -679,7 +684,7 @@ function createTrustedAgentFirstMockVscode(options = {}) {
           await delay(30);
           try {
             await requestLoopback(
-              `http://127.0.0.1:${options.loopbackPort}/callback?code=e2e-code-123&state=${state}`
+              `http://127.0.0.1:${options.loopbackPort}/callback?code=${options.callbackCode ?? "e2e-code-123"}&state=${state}`
             );
           } catch {
             // Login will fail on its own timeout if the callback never lands.
@@ -707,6 +712,8 @@ test("login feeds the default in-memory injection and the ACP host child receive
   const loopbackPort = 8197;
   const { api, registeredCommands } = createTrustedAgentFirstMockVscode({ loopbackPort });
   const context = { subscriptions: [] };
+  const stateDir = mkdtempSync(path.join(tmpdir(), "koality-vault-e2e-"));
+  const stateFile = path.join(stateDir, "mock-vault-state.json");
 
   const ext = await activate(context, api, {
     enableSessionSync: false,
@@ -714,23 +721,40 @@ test("login feeds the default in-memory injection and the ACP host child receive
     acpBinaryPath: process.execPath,
     acpBinaryArgs: [path.join(repoRoot, "tests", "fixtures", "env-probe-agent.mjs")],
     spokeBinaryPath: process.execPath,
-    spokeCliArgsPrefix: ["-e", "process.exit(0)"],
+    spokeCliArgsPrefix: [path.join(repoRoot, "tests", "fixtures", "mock-harness-cli.mjs")],
+    spokeCliEnv: { MOCK_HARNESS_VAULT_STATE: stateFile },
     vaultLoopbackPort: loopbackPort,
   });
 
-  const expectedToken = "sk-ant-oauth-e2e-code-123";
+  // The captured callback code; for the CLI's --api-key branch the stored
+  // value is the raw submitted value (internal/auth/oauth_flows.go:75-89).
+  const expectedToken = "e2e-code-123";
   assert.equal(ext.vaultProxy.hasCredentials(), false, "no manual seeding before login");
 
-  const before = (await execFileAsync("git", ["status", "--porcelain"], { cwd: repoRoot, shell: false })).stdout;
+  const before = (await execFileAsync("git", ["status", "--porcelain", "--ignored"], { cwd: repoRoot, shell: false })).stdout;
+  const flowStart = Date.now();
   const result = await registeredCommands.get("koality.vaultSignIn")("anthropic");
   assert.equal(result.ok, true);
   assert.equal(result.provider, "anthropic");
+  assert.equal(result.injected, true);
 
-  // The login exchange itself populated the in-memory proxy: no test seeding.
+  // The (stub) CLI stored the branch-correct value; the IDE verified its
+  // captured credential against that vault fingerprint and injected exactly
+  // what the CLI holds.
+  const stored = JSON.parse(readFileSync(stateFile, "utf8")).providers.anthropic;
+  assert.equal(stored.access_token, expectedToken);
   assert.equal(ext.vaultProxy.hasCredentials(), true);
   assert.deepEqual(ext.vaultProxy.getInjectedEntries(), {
     ANTHROPIC_API_KEY: expectedToken,
   });
+  assert.match(ext.chatViewProvider.getLatestMilestone(), /verified against the harness CLI vault/);
+
+  // The IDE's own status surface confirms the CLI vault fingerprint matches
+  // the injected value.
+  const refreshed = await registeredCommands.get("koality.vaultRefresh")();
+  assert.equal(refreshed.available, true);
+  const anthropicRow = refreshed.providers.find((row) => row.provider === "anthropic");
+  assert.equal(anthropicRow?.tokenMasked, maskToken(expectedToken));
 
   // The ACP host child process receives the injected env var: the env-probe
   // agent echoes its own process.env.ANTHROPIC_API_KEY through the ACP
@@ -738,13 +762,97 @@ test("login feeds the default in-memory injection and the ACP host child receive
   await ext.ensureAgentHost();
   assert.equal(ext.initializeResult?.envProbe, expectedToken);
 
-  // Zero-disk invariant across the whole login -> spawn flow.
-  const after = (await execFileAsync("git", ["status", "--porcelain"], { cwd: repoRoot, shell: false })).stdout;
+  // Zero-disk invariant across the whole login -> spawn flow: the repository
+  // (including ignored files) is untouched, and no recently modified file
+  // under the harness CLI's default state dir contains the secret. CLI-side
+  // keyring persistence (~/.harness, OS keyring) is CLI-owned and outside the
+  // IDE's write path; the IDE writes nothing there.
+  const after = (await execFileAsync("git", ["status", "--porcelain", "--ignored"], { cwd: repoRoot, shell: false })).stdout;
   assert.equal(after, before);
   assert.equal(after.includes(expectedToken), false);
+  const harnessDir = path.join(os.homedir(), ".harness");
+  if (existsSync(harnessDir)) {
+    const offenders = [];
+    const stack = [harnessDir];
+    let scanned = 0;
+    while (stack.length > 0 && scanned < 200) {
+      const current = stack.pop();
+      let entries;
+      try {
+        entries = readdirSync(current, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (scanned >= 200) {
+          break;
+        }
+        const entryPath = path.join(current, entry.name);
+        if (entry.isDirectory()) {
+          stack.push(entryPath);
+          continue;
+        }
+        scanned += 1;
+        try {
+          const info = statSync(entryPath);
+          if (!info.isFile() || info.mtimeMs < flowStart - 2_000) {
+            continue;
+          }
+          if (readFileSync(entryPath, "utf8").includes(expectedToken)) {
+            offenders.push(entryPath);
+          }
+        } catch {
+          // unreadable entries cannot hide a fresh secret we wrote
+        }
+      }
+    }
+    assert.deepEqual(offenders, []);
+  }
 
   await deactivate();
   assert.equal(ext.vaultProxy.hasCredentials(), false, "deactivate clears in-memory secrets");
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("gemini auto-discovery wins: the IDE refuses to inject a divergent value", async () => {
+  const loopbackPort = 8203;
+  const { api, registeredCommands } = createTrustedAgentFirstMockVscode({
+    loopbackPort,
+    callbackCode: "gemini-capture-code-9",
+  });
+  const context = { subscriptions: [] };
+  const stateDir = mkdtempSync(path.join(tmpdir(), "koality-vault-gemini-"));
+  const stateFile = path.join(stateDir, "mock-vault-state.json");
+
+  const ext = await activate(context, api, {
+    enableSessionSync: false,
+    enableSpokeDiscovery: false,
+    spokeBinaryPath: process.execPath,
+    spokeCliArgsPrefix: [path.join(repoRoot, "tests", "fixtures", "mock-harness-cli.mjs")],
+    spokeCliEnv: {
+      MOCK_HARNESS_VAULT_STATE: stateFile,
+      // Ambient discovery source (internal/auth/oauth_flows.go:228-234): the
+      // CLI stores this instead of consuming the IDE's submitted value.
+      GEMINI_CLI_TOKEN: "ya29.mock-discovered-token-123456",
+    },
+    vaultLoopbackPort: loopbackPort,
+  });
+
+  const result = await registeredCommands.get("koality.vaultSignIn")("gemini");
+  assert.equal(result.ok, true);
+  assert.equal(result.injected, false, "divergent credential must not be injected");
+
+  // The CLI vault holds the auto-discovered value, not the captured code.
+  const stored = JSON.parse(readFileSync(stateFile, "utf8")).providers.gemini;
+  assert.equal(stored.access_token, "ya29.mock-discovered-token-123456");
+  assert.equal(ext.vaultProxy.hasCredentials(), false);
+  assert.match(
+    ext.chatViewProvider.getLatestMilestone(),
+    /did not inject credentials/
+  );
+
+  await deactivate();
+  rmSync(stateDir, { recursive: true, force: true });
 });
 
 test("VaultLoginService completes a login end-to-end without leaking the code", async () => {
@@ -846,6 +954,167 @@ test("VaultLoginService reports timeout and state mismatch without leaking the v
   assert.equal(mismatchResult.reason, "state_mismatch");
   assert.match(mismatchResult.detail, /state validation failed/i);
   assert.equal(mismatchResult.detail.length < 300, true);
+});
+
+// ---------------------------------------------------------------------------
+// Post-login reconciliation against the CLI vault fingerprint
+// ---------------------------------------------------------------------------
+
+function openExternalFiringCallback(port, code = "unit-code-123") {
+  return async (url) => {
+    const state = new URL(url).searchParams.get("state");
+    await delay(20);
+    await requestLoopback(`http://127.0.0.1:${port}/callback?code=${code}&state=${state}`);
+  };
+}
+
+test("injectedCredentialFor matches the CLI branch actually invoked", () => {
+  // --api-key branch stores the value verbatim (oauth_flows.go:75-89): no
+  // browser-flow `sk-ant-oauth-` derivation may be applied.
+  assert.equal(injectedCredentialFor("anthropic", "  raw-code-value-9 "), "raw-code-value-9");
+  assert.equal(injectedCredentialFor("gemini", "stdin-code-1"), "stdin-code-1");
+});
+
+test("login verifies the injected credential against the CLI vault fingerprint", async () => {
+  const events = [];
+  let successEvent;
+  const service = new VaultLoginService({
+    openExternal: openExternalFiringCallback(8199),
+    port: 8199,
+    timeoutMs: 10_000,
+    onEvent: (message) => events.push(message),
+    onLoginSuccess: (event) => {
+      successEvent = event;
+    },
+    statusProvider: async () => ({
+      available: true,
+      reason: "ok",
+      providers: [
+        {
+          provider: "anthropic",
+          authenticated: true,
+          status: "VALID",
+          profile: "developer-api-key",
+          expires: "Never (API Key)",
+          // The CLI vault fingerprint for the captured value.
+          tokenMasked: maskToken("unit-code-123"),
+          tokenType: "ApiKey",
+        },
+      ],
+      collectedAt: new Date().toISOString(),
+    }),
+    completionDelegate: async () => ({ completed: true, via: "cli" }),
+  });
+
+  const result = await service.login("anthropic");
+  assert.equal(result.ok, true);
+  assert.equal(result.injected, true);
+  assert.equal(successEvent?.verification, "verified");
+  assert.equal(successEvent?.accessToken, "unit-code-123");
+  assert.equal(
+    events.some((message) => message.includes("may differ") || message.includes("will not inject")),
+    false
+  );
+});
+
+test("login skips injection when the CLI vault holds a different credential", async () => {
+  const events = [];
+  let successCalls = 0;
+  const service = new VaultLoginService({
+    openExternal: openExternalFiringCallback(8200),
+    port: 8200,
+    timeoutMs: 10_000,
+    onEvent: (message) => events.push(message),
+    onLoginSuccess: () => {
+      successCalls += 1;
+    },
+    statusProvider: async () => ({
+      available: true,
+      reason: "ok",
+      providers: [
+        {
+          provider: "anthropic",
+          authenticated: true,
+          status: "VALID",
+          profile: "claude-code-ambient",
+          expires: "2026-12-25 00:00:00 UTC",
+          // A fingerprint that cannot come from the captured value.
+          tokenMasked: "differe...nt12",
+          tokenType: "Bearer",
+        },
+      ],
+      collectedAt: new Date().toISOString(),
+    }),
+    completionDelegate: async () => ({ completed: true, via: "cli" }),
+  });
+
+  const result = await service.login("anthropic");
+  assert.equal(result.ok, true);
+  assert.equal(result.injected, false);
+  assert.equal(successCalls, 0, "a divergent value must never reach the proxy");
+  assert.ok(events.some((message) => message.includes("will not inject")));
+  assert.match(result.detail, /different credential/);
+});
+
+test("login warns when the CLI status surface cannot verify the credential", async () => {
+  const events = [];
+  let successEvent;
+  const service = new VaultLoginService({
+    openExternal: openExternalFiringCallback(8201),
+    port: 8201,
+    timeoutMs: 10_000,
+    onEvent: (message) => events.push(message),
+    onLoginSuccess: (event) => {
+      successEvent = event;
+    },
+    statusProvider: async () => ({
+      available: false,
+      reason: "cli_failed",
+      providers: [],
+      collectedAt: new Date().toISOString(),
+    }),
+    completionDelegate: async () => ({ completed: true, via: "cli" }),
+  });
+
+  const result = await service.login("anthropic");
+  assert.equal(result.ok, true);
+  assert.equal(result.injected, true);
+  assert.equal(successEvent?.verification, "inconclusive");
+  assert.ok(events.some((message) => message.includes("may differ")));
+});
+
+test("login error details scrub the submitted code and credential-shaped values", async () => {
+  const service = new VaultLoginService({
+    openExternal: openExternalFiringCallback(8202),
+    port: 8202,
+    timeoutMs: 10_000,
+    completionDelegate: async () => {
+      throw new Error(
+        "vault CLI exploded for unit-code-123 holding sk-ant-RAWTOKENVALUE12345"
+      );
+    },
+  });
+
+  const result = await service.login("anthropic");
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "internal");
+  assert.equal(result.detail.includes("unit-code-123"), false);
+  assert.equal(result.detail.includes("sk-ant-RAWTOKENVALUE12345"), false);
+  assert.ok(result.detail.includes("[redacted]"));
+});
+
+test("redactCredentialShapes scrubs supplied values and raw token shapes generically", () => {
+  assert.equal(
+    redactCredentialShapes("failed with sk-ant-RAWTOKENVALUE12345 and ya29.RAWGOOGLETOKEN99", ["unit-code-123"]),
+    `failed with ${"[redacted]"} and ${"[redacted]"}`
+  );
+  assert.equal(
+    redactCredentialShapes("callback code unit-code-123 rejected", ["unit-code-123"]),
+    `callback code ${"[redacted]"} rejected`
+  );
+  // Masked display values survive (below the 8-char leak floor).
+  assert.equal(redactCredentialShapes("token sk-ant-...XYZ9 ok"), "token sk-ant-...XYZ9 ok");
+  assert.equal(redactCredentialShapes("", []), "");
 });
 
 // ---------------------------------------------------------------------------

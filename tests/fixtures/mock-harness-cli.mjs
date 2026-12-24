@@ -1,6 +1,44 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import process from "node:process";
 
+/**
+ * Mirrors the harness CLI's token masking (internal/auth/pkce.go:29-44,
+ * MaskToken) so `auth status --json` output matches the real CLI shape.
+ */
+function maskToken(value) {
+  const token = (value ?? "").trim();
+  if (token.length === 0) {
+    return "";
+  }
+  if (token.length <= 8) {
+    return "***";
+  }
+  if (token.length <= 13) {
+    return `${token.slice(0, 2)}...${token.slice(-2)}`;
+  }
+  return `${token.slice(0, 6)}...${token.slice(-4)}`;
+}
+
+function loadVaultState() {
+  const statePath = process.env.MOCK_HARNESS_VAULT_STATE;
+  if (!statePath) {
+    return {};
+  }
+  try {
+    return JSON.parse(readFileSync(statePath, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function saveVaultState(state) {
+  const statePath = process.env.MOCK_HARNESS_VAULT_STATE;
+  if (!statePath) {
+    return;
+  }
+  writeFileSync(statePath, JSON.stringify(state, null, 2), "utf8");
+}
+
 function loadConfig() {
   const inline = process.env.MOCK_HARNESS_JSON;
   if (inline) {
@@ -49,7 +87,7 @@ function positionalArgs(args, flagsWithValues) {
   return result;
 }
 
-function main() {
+async function main() {
   captureEnvIfRequested();
   const config = loadConfig();
   const args = process.argv.slice(2);
@@ -170,8 +208,112 @@ function main() {
     return;
   }
 
+  if (sub === "auth" && args[1] === "login") {
+    const statePath = process.env.MOCK_HARNESS_VAULT_STATE;
+    if (!statePath) {
+      process.stderr.write("MOCK_HARNESS_VAULT_STATE is required for auth login\n");
+      process.exit(2);
+    }
+    const provider = args[2] ?? "";
+    const apiKey = parseFlagValue(args, "--api-key");
+    const state = loadVaultState();
+    state.providers ??= {};
+
+    if (apiKey !== undefined) {
+      // Mirrors the CLI API-key branches (internal/auth/oauth_flows.go:75-89
+      // for anthropic, :201-226 for gemini/openai): the supplied value is
+      // stored verbatim (trimmed), no browser-flow derivation.
+      const clean = apiKey.trim();
+      const bearer = clean.startsWith("sk-ant-oat01-") || clean.startsWith("Bearer ");
+      state.providers[provider] = {
+        provider,
+        authenticated: true,
+        status: "VALID",
+        profile: bearer ? "claude-code-token" : "developer-api-key",
+        expires: "Never (API Key)",
+        token_type: bearer ? "Bearer" : "ApiKey",
+        access_token: clean,
+      };
+      saveVaultState(state);
+      process.stdout.write(`${provider} credential stored successfully (${maskToken(clean)}).\n`);
+      return;
+    }
+
+    if (provider === "gemini") {
+      // Mirrors LoginGemini's auto-discovery precedence
+      // (internal/auth/oauth_flows.go:228-234): ambient GEMINI_CLI_TOKEN /
+      // GOOGLE_OAUTH_ACCESS_TOKEN win before the stdin prompt is read.
+      const discovered = (
+        process.env.GEMINI_CLI_TOKEN ?? process.env.GOOGLE_OAUTH_ACCESS_TOKEN ?? ""
+      ).trim();
+      if (discovered.length > 0) {
+        state.providers.gemini = {
+          provider: "gemini",
+          authenticated: true,
+          status: "VALID",
+          profile: "gemini-env",
+          expires: new Date(Date.now() + 3_600_000).toISOString(),
+          token_type: "Bearer",
+          access_token: discovered,
+        };
+        saveVaultState(state);
+        process.stdout.write(
+          `Google Gemini session credentials auto-discovered (${maskToken(discovered)}).\n`
+        );
+        return;
+      }
+      // promptSecret stdin path (internal/auth/oauth_flows.go:255-273): the
+      // submitted value is stored as-is.
+      let submitted = "";
+      for await (const chunk of process.stdin) {
+        submitted += chunk;
+      }
+      const clean = submitted.trim();
+      if (clean.length === 0) {
+        process.stderr.write("no credential provided\n");
+        process.exit(1);
+      }
+      state.providers.gemini = {
+        provider: "gemini",
+        authenticated: true,
+        status: "VALID",
+        profile: "google-user",
+        expires: "Never (API Key)",
+        token_type: "ApiKey",
+        access_token: clean,
+      };
+      saveVaultState(state);
+      process.stdout.write(`Google Gemini credential stored successfully (${maskToken(clean)}).\n`);
+      return;
+    }
+
+    process.stderr.write(`mock CLI does not implement browser-flow login for '${provider}'\n`);
+    process.exit(2);
+  }
+
+  if (sub === "auth" && args[1] === "status") {
+    // Mirrors the ProviderStatus JSON shape (internal/commands/auth.go:65-73).
+    const state = loadVaultState();
+    const providers = Object.values(state.providers ?? {}).map((entry) => ({
+      provider: entry.provider,
+      authenticated: true,
+      status: "VALID",
+      profile: entry.profile,
+      expires: entry.expires,
+      token_masked: maskToken(entry.access_token),
+      token_type: entry.token_type,
+    }));
+    process.stdout.write(
+      JSON.stringify({ active_vault_backend: "mock-keyring", providers })
+    );
+    return;
+  }
+
   process.stderr.write(`Unsupported mock CLI args: ${args.join(" ")}\n`);
   process.exit(2);
 }
 
-main();
+main().catch((err) => {
+  process.stderr.write(`mock CLI failure: ${String(err)}\n`);
+  process.exit(2);
+});

@@ -2,6 +2,7 @@ import {
   HarnessCliUnavailableError,
   type HarnessCliRunnerLike,
 } from "./cliRunner.ts";
+import type { VaultAuthStatusSnapshot } from "./authStatusService.ts";
 import {
   isPkceSupportedProvider,
   PKCE_PROVIDER_DESCRIPTORS,
@@ -13,6 +14,7 @@ import {
   PkceTimeoutError,
   type PkceCaptureResult,
 } from "./pkceFlow.ts";
+import { redactCredentialShapes } from "./vaultProxyService.ts";
 
 export interface OAuthCompletionRequest {
   readonly provider: string;
@@ -32,27 +34,56 @@ export type OAuthCompletionDelegate = (
 ) => Promise<OAuthCompletionResult>;
 
 /**
- * Mirrors the harness CLI's own post-exchange credential derivation
- * (internal/auth/oauth_flows.go): anthropic stores `sk-ant-oauth-` + the
- * authorization code (truncated at 40 chars); stdin-completed providers store
- * the submitted value as-is. The IDE keeps the derived token in memory only —
- * it is populated into the VaultProxyService at login time, never written to
- * disk, and never rendered or logged.
+ * Single source of truth for the credential the IDE injects after login. It is
+ * derived from the CLI branch the IDE actually invokes — NOT the browser-flow
+ * branch:
+ *
+ * - anthropic: the IDE completes via `harness auth login <p> --api-key <code>`
+ *   (createCliCompletionDelegate), whose API-key branch stores the supplied
+ *   value verbatim — `AccessToken: strings.TrimSpace(apiKey)`
+ *   (internal/auth/oauth_flows.go:75-89). The `sk-ant-oauth-<code>` derivation
+ *   lives only in the separate loopback browser branch
+ *   (internal/auth/oauth_flows.go:142-155), which this invocation never
+ *   executes, so it must NOT be applied here.
+ * - gemini: the IDE completes via the CLI's stdin prompt
+ *   (createCliCompletionDelegate); the stdin path stores the submitted value
+ *   as-is (internal/auth/oauth_flows.go:255-273), but ambient auto-discovery
+ *   runs first and can win without consuming the submitted value
+ *   (internal/auth/oauth_flows.go:228-234). That divergence is detected by the
+ *   post-login reconciliation against `auth status --json` fingerprints.
  */
-export function deriveVaultAccessToken(
+export function injectedCredentialFor(
   provider: string,
   authorizationCode: string,
 ): string {
-  if (provider === "anthropic") {
-    const token = `sk-ant-oauth-${authorizationCode}`;
-    return token.length > 40 ? token.slice(0, 40) : token;
+  return authorizationCode.trim();
+}
+
+/**
+ * Mirrors the harness CLI's token masking (internal/auth/pkce.go:29-44,
+ * MaskToken) so the IDE can compare its captured credential against the
+ * `token_masked` fingerprint exposed by `harness auth status --json`
+ * (internal/commands/auth.go:65-73).
+ */
+export function maskToken(value: string): string {
+  const token = value.trim();
+  if (token.length === 0) {
+    return "";
   }
-  return authorizationCode;
+  if (token.length <= 8) {
+    return "***";
+  }
+  if (token.length <= 13) {
+    return `${token.slice(0, 2)}...${token.slice(-2)}`;
+  }
+  return `${token.slice(0, 6)}...${token.slice(-4)}`;
 }
 
 export interface VaultLoginSuccessEvent {
   readonly provider: string;
   readonly accessToken: string;
+  /** Outcome of the post-login reconciliation against the CLI vault. */
+  readonly verification: "verified" | "inconclusive";
 }
 
 export interface CliCompletionDelegateOptions {
@@ -119,7 +150,16 @@ export interface VaultLoginResult {
   readonly provider?: string;
   readonly reason?: VaultLoginFailureReason;
   readonly detail?: string;
+  /**
+   * Whether the captured credential was injected into the in-memory proxy.
+   * `false` means the login succeeded but the harness CLI vault holds a
+   * different credential for the provider, so the IDE refused to inject a
+   * divergent value (fail-honest).
+   */
+  readonly injected?: boolean;
 }
+
+export type VaultCredentialVerification = "verified" | "mismatch" | "inconclusive";
 
 export interface VaultLoginServiceOptions {
   readonly openExternal: (url: string) => Promise<void> | void;
@@ -136,6 +176,12 @@ export interface VaultLoginServiceOptions {
    * token is in memory only and must never be logged or persisted.
    */
   readonly onLoginSuccess?: (event: VaultLoginSuccessEvent) => void;
+  /**
+   * Post-login reconciliation surface: the CLI's `auth status --json`
+   * snapshot, used to verify that the credential the IDE is about to inject
+   * matches the fingerprint the CLI vault actually holds.
+   */
+  readonly statusProvider?: () => Promise<VaultAuthStatusSnapshot>;
 }
 
 const MAX_DETAIL_CHARS = 300;
@@ -183,6 +229,7 @@ export class VaultLoginService {
   private readonly timeoutMs?: number;
   private readonly onEvent?: (message: string) => void;
   private readonly onLoginSuccess?: (event: VaultLoginSuccessEvent) => void;
+  private readonly statusProvider?: () => Promise<VaultAuthStatusSnapshot>;
 
   constructor(options: VaultLoginServiceOptions) {
     this.openExternal = options.openExternal;
@@ -197,6 +244,37 @@ export class VaultLoginService {
     this.timeoutMs = options.timeoutMs;
     this.onEvent = options.onEvent;
     this.onLoginSuccess = options.onLoginSuccess;
+    this.statusProvider = options.statusProvider;
+  }
+
+  /**
+   * Compares the captured credential against the `token_masked` fingerprint
+   * the harness CLI vault reports for the provider. Verified means the CLI
+   * holds the same value the IDE captured; mismatch means the CLI stored
+   * something else (for example gemini auto-discovery winning over the stdin
+   * path); inconclusive means the status surface could not answer.
+   */
+  private async reconcileStoredCredential(
+    provider: string,
+    accessToken: string,
+  ): Promise<VaultCredentialVerification> {
+    if (!this.statusProvider) {
+      return "inconclusive";
+    }
+    let snapshot: VaultAuthStatusSnapshot | undefined;
+    try {
+      snapshot = await this.statusProvider();
+    } catch {
+      return "inconclusive";
+    }
+    if (!snapshot?.available) {
+      return "inconclusive";
+    }
+    const entry = snapshot.providers.find((candidate) => candidate.provider === provider);
+    if (!entry?.tokenMasked) {
+      return "inconclusive";
+    }
+    return entry.tokenMasked === maskToken(accessToken) ? "verified" : "mismatch";
   }
 
   async login(providerRaw: string): Promise<VaultLoginResult> {
@@ -232,30 +310,59 @@ export class VaultLoginService {
 
     try {
       const capture: PkceCaptureResult = await flow.start();
-      const completion = await this.completionDelegate({
-        provider,
-        authorizationCode: capture.code,
-        codeVerifier: capture.verifier,
-        redirectUri: capture.redirectUri,
-      });
-      if (!completion.completed) {
+      // Error paths after capture scrub the submitted code and credential-
+      // shaped values generically, on top of the proxy's known values.
+      const scrub = (text: string): string =>
+        redactCredentialShapes(this.redact(text), [capture.code]);
+      try {
+        const completion = await this.completionDelegate({
+          provider,
+          authorizationCode: capture.code,
+          codeVerifier: capture.verifier,
+          redirectUri: capture.redirectUri,
+        });
+        if (!completion.completed) {
+          return {
+            ok: false,
+            provider,
+            reason: "completion_failed",
+            detail: bounded(
+              scrub(completion.detail ?? "The harness CLI could not complete the exchange."),
+            ),
+          };
+        }
+
+        // The captured credential is still in scope: the injected value comes
+        // from the CLI branch actually invoked (see injectedCredentialFor) and
+        // is reconciled against the CLI vault fingerprint before injection.
+        const captured = injectedCredentialFor(provider, capture.code);
+        const verification = await this.reconcileStoredCredential(provider, captured);
+        if (verification === "mismatch") {
+          this.onEvent?.(
+            `The harness CLI vault holds a different credential for ${provider}; the IDE will not inject a divergent value.`
+          );
+          return {
+            ok: true,
+            provider,
+            injected: false,
+            detail: "The harness CLI vault holds a different credential for this provider; the IDE did not inject it.",
+          };
+        }
+        if (verification === "inconclusive") {
+          this.onEvent?.(
+            `The injected credential for ${provider} could not be verified against the harness CLI vault; the IDE-injected value may differ from CLI-stored credentials.`
+          );
+        }
+        this.onLoginSuccess?.({ provider, accessToken: captured, verification });
+        return { ok: true, provider, injected: true };
+      } catch (err) {
         return {
           ok: false,
           provider,
-          reason: "completion_failed",
-          detail: bounded(
-            this.redact(completion.detail ?? "The harness CLI could not complete the exchange."),
-          ),
+          reason: classifyError(err),
+          detail: bounded(scrub(err instanceof Error ? err.message : String(err))),
         };
       }
-      // The captured credential is still in scope here: derive the access
-      // token exactly as the harness CLI does and hand it to the host's
-      // in-memory proxy before the code goes out of scope.
-      this.onLoginSuccess?.({
-        provider,
-        accessToken: deriveVaultAccessToken(provider, capture.code),
-      });
-      return { ok: true, provider };
     } catch (err) {
       return {
         ok: false,
