@@ -31,6 +31,7 @@ import {
   isDeferralRecoveryStopReason,
   parseSecondaryQuotaState,
   readSecondaryQuotaState,
+  resolvePrimaryRepoRoot,
   resolveQuotaStatePath,
   withSecondaryQuotaState,
   MAX_QUOTA_STATE_BYTES,
@@ -800,6 +801,26 @@ test("quota state parsing mirrors the CLI checkSecondaryAvailability semantics",
   assert.equal(parseSecondaryQuotaState("x".repeat(MAX_QUOTA_STATE_BYTES + 1), now), null);
 });
 
+test("subsecond now uses the CLI's integer-second arithmetic, never Math.round", () => {
+  // deferral.go:179-186: now := float64(time.Now().Unix()) (integer seconds);
+  // remaining := int(reset_at - now) truncates. With reset_at=1001 and a
+  // fractional now of 1000.6 the CLI reports ~1 second left and stays
+  // exhausted; Math.round(1001 - 1000.6) = 0 would clear the badge early.
+  assert.deepEqual(
+    parseSecondaryQuotaState(JSON.stringify({ exhausted: true, reset_at: 1001 }), 1000.6),
+    { exhausted: true, remainingSec: 1 }
+  );
+  assert.deepEqual(
+    parseSecondaryQuotaState(JSON.stringify({ exhausted: true, reset_at: 1000 }), 999.6),
+    { exhausted: true, remainingSec: 1 }
+  );
+  // reset_at reached under integer seconds -> available, matching the CLI.
+  assert.deepEqual(
+    parseSecondaryQuotaState(JSON.stringify({ exhausted: true, reset_at: 1000 }), 1000.6),
+    { exhausted: false, remainingSec: 0 }
+  );
+});
+
 test("quota state path is contained in the workspace root", () => {
   const root = path.resolve("some-root");
   const quotaPath = resolveQuotaStatePath("some-root");
@@ -809,30 +830,297 @@ test("quota state path is contained in the workspace root", () => {
   assert.equal(resolveQuotaStatePath("  "), undefined);
 });
 
-test("quota state read degrades to null without the file and finds active lockouts", async () => {
-  const root = path.resolve("quota-root");
+test("quota state read finds active lockouts and degrades with reasons on real files", async (t) => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+  const os = await import("node:os");
+  const root = mkdtempSync(path.join(os.tmpdir(), "koality-quota-read-"));
+  t.after(async () => {
+    rmSync(root, { recursive: true, force: true });
+  });
+  mkdirSync(path.join(root, "scratch"), { recursive: true });
+  const nowSec = 5_000;
+  const quotaPath = path.join(root, "scratch", "quota_state.json");
+
+  writeFileSync(quotaPath, JSON.stringify({ exhausted: true, reset_at: nowSec + 600 }), "utf8");
+  const found = await readSecondaryQuotaState(root, {
+    nowSec,
+    resolvePrimaryRoot: async () => root,
+  });
+  assert.deepEqual(found.state, { exhausted: true, remainingSec: 600 });
+  assert.equal(found.rootSource, "primary-repo-root");
+
+  // git unavailable -> workspace-root fallback, equally contained.
+  const fallback = await readSecondaryQuotaState(root, {
+    nowSec,
+    resolvePrimaryRoot: async () => undefined,
+  });
+  assert.equal(fallback.rootSource, "workspace-root-fallback");
+  assert.deepEqual(fallback.state, { exhausted: true, remainingSec: 600 });
+
+  rmSync(quotaPath);
+  const absent = await readSecondaryQuotaState(root, {
+    nowSec,
+    resolvePrimaryRoot: async () => root,
+  });
+  assert.equal(absent.state, null);
+  assert.match(absent.degradeReason ?? "", /not found/);
+
+  writeFileSync(quotaPath, "garbage", "utf8");
+  const garbage = await readSecondaryQuotaState(root, {
+    nowSec,
+    resolvePrimaryRoot: async () => root,
+  });
+  assert.equal(garbage.state, null);
+  assert.match(garbage.degradeReason ?? "", /not parseable/);
+});
+
+test("quota state read is byte-bounded: oversized files are refused with one capped read", async (t) => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+  const os = await import("node:os");
+  const root = mkdtempSync(path.join(os.tmpdir(), "koality-quota-cap-"));
+  t.after(async () => {
+    rmSync(root, { recursive: true, force: true });
+  });
+  mkdirSync(path.join(root, "scratch"), { recursive: true });
   const quotaPath = path.join(root, "scratch", "quota_state.json");
   const nowSec = 5_000;
-  const files = new Map([
-    [quotaPath, JSON.stringify({ exhausted: true, reset_at: nowSec + 600 })],
-  ]);
-  const quota = await readSecondaryQuotaState(root, {
-    nowSec,
-    readFileImpl: async (filePath) => {
-      if (!files.has(filePath)) {
-        throw new Error("ENOENT");
-      }
-      return files.get(filePath);
-    },
-  });
-  assert.deepEqual(quota, { exhausted: true, remainingSec: 600 });
+  const options = { nowSec, resolvePrimaryRoot: async () => root };
 
-  const missing = await readSecondaryQuotaState(root, {
-    readFileImpl: async () => {
-      throw new Error("ENOENT");
+  // 16 MiB file: the reader opens with a fixed 4,096-byte buffer and refuses
+  // when the first read fills the cap; the truncated content is never parsed.
+  writeFileSync(quotaPath, Buffer.alloc(16 * 1024 * 1024, 0x61));
+  const allocations = [];
+  const originalAlloc = Buffer.alloc;
+  Buffer.alloc = function patchedAlloc(size, ...rest) {
+    allocations.push(size);
+    return originalAlloc.call(Buffer, size, ...rest);
+  };
+  try {
+    const big = await readSecondaryQuotaState(root, options);
+    assert.equal(big.state, null);
+    assert.match(big.degradeReason ?? "", /fills the bounded read cap/);
+  } finally {
+    Buffer.alloc = originalAlloc;
+  }
+  assert.ok(allocations.length >= 1, "expected at least one allocation during the read");
+  assert.ok(
+    allocations.every((size) => size <= MAX_QUOTA_STATE_BYTES),
+    `read must allocate a fixed bounded buffer (saw ${allocations.join(",")})`
+  );
+
+  // Multibyte payload just over 4096 BYTES but far under 4096 code units:
+  // the cap is bytes, not JS string length.
+  const overBytesNote = "é".repeat(2035); // 4,070 bytes
+  const overText = JSON.stringify({ note: overBytesNote, exhausted: true, reset_at: 96_000 });
+  assert.equal(Buffer.byteLength(overText, "utf8") > MAX_QUOTA_STATE_BYTES, true);
+  assert.equal(overText.length < MAX_QUOTA_STATE_BYTES, true);
+  writeFileSync(quotaPath, overText, "utf8");
+  const over = await readSecondaryQuotaState(root, options);
+  assert.equal(over.state, null);
+  assert.match(over.degradeReason ?? "", /fills the bounded read cap/);
+
+  // Just under the cap: parses fine.
+  const underNote = "é".repeat(1_900); // 3,800 bytes
+  const underText = JSON.stringify({ note: underNote, exhausted: true, reset_at: 96_000 });
+  assert.equal(Buffer.byteLength(underText, "utf8") <= MAX_QUOTA_STATE_BYTES, true);
+  writeFileSync(quotaPath, underText, "utf8");
+  const under = await readSecondaryQuotaState(root, options);
+  assert.deepEqual(under.state, { exhausted: true, remainingSec: 91_000 });
+
+  // Exactly the cap: fills the buffer -> refused, per the never-parse rule.
+  let exactNote = "";
+  let exactText = "";
+  for (let chars = 1; chars < 4_096; chars += 1) {
+    exactText = JSON.stringify({ note: "a".repeat(chars), exhausted: true, reset_at: 96_000 });
+    if (Buffer.byteLength(exactText, "utf8") === MAX_QUOTA_STATE_BYTES) {
+      exactNote = "a".repeat(chars);
+      break;
+    }
+  }
+  assert.equal(Buffer.byteLength(exactText, "utf8"), MAX_QUOTA_STATE_BYTES);
+  assert.ok(exactNote.length > 0);
+  writeFileSync(quotaPath, exactText, "utf8");
+  const exact = await readSecondaryQuotaState(root, options);
+  assert.equal(exact.state, null);
+  assert.match(exact.degradeReason ?? "", /fills the bounded read cap/);
+});
+
+test("junctioned scratch cannot redirect the quota-state read outside the root", async (t) => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, symlinkSync, statSync } =
+    await import("node:fs");
+  const os = await import("node:os");
+  const root = mkdtempSync(path.join(os.tmpdir(), "koality-junction-"));
+  const outside = mkdtempSync(path.join(os.tmpdir(), "koality-junction-out-"));
+  t.after(async () => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+
+  mkdirSync(path.join(outside, "scratch"), { recursive: true });
+  const sentinelPath = path.join(outside, "scratch", "quota_state.json");
+  const sentinel = JSON.stringify({ exhausted: true, reset_at: 9_999_999 });
+  writeFileSync(sentinelPath, sentinel, "utf8");
+  const sentinelBefore = statSync(sentinelPath);
+
+  symlinkSync(path.join(outside, "scratch"), path.join(root, "scratch"), "junction");
+  const options = { nowSec: 5_000, resolvePrimaryRoot: async () => root };
+
+  // Outside file visible through the junction: physical containment refuses.
+  const through = await readSecondaryQuotaState(root, options);
+  assert.equal(through.state, null);
+  assert.match(through.degradeReason ?? "", /outside the resolved root/);
+
+  // Sentinel untouched: the outside file was never consumed or modified.
+  assert.equal(readFileSync(sentinelPath, "utf8"), sentinel);
+  const sentinelAfter = statSync(sentinelPath);
+  assert.equal(sentinelAfter.mtimeMs, sentinelBefore.mtimeMs);
+  assert.equal(sentinelAfter.size, sentinelBefore.size);
+
+  // Outside file removed: the junction ancestor itself is a reparse point.
+  rmSync(sentinelPath);
+  const dangling = await readSecondaryQuotaState(root, options);
+  assert.equal(dangling.state, null);
+  assert.match(dangling.degradeReason ?? "", /reparse point/);
+});
+
+test("primary root resolution mirrors GetPrimaryRepoRoot fast path and git probe", async (t) => {
+  const { mkdtempSync, mkdirSync, rmSync } = await import("node:fs");
+  const os = await import("node:os");
+  const primary = mkdtempSync(path.join(os.tmpdir(), "koality-primary-"));
+  const noGitRoot = mkdtempSync(path.join(os.tmpdir(), "koality-nogit-"));
+  t.after(async () => {
+    rmSync(primary, { recursive: true, force: true });
+    rmSync(noGitRoot, { recursive: true, force: true });
+  });
+
+  // Fast path (status.go:49-53): a .git directory means this checkout IS the
+  // primary repo; git is never invoked.
+  mkdirSync(path.join(primary, ".git"));
+  let execCalls = 0;
+  const fastPath = await resolvePrimaryRepoRoot(primary, {
+    execFileImpl: async () => {
+      execCalls += 1;
+      return { stdout: "" };
     },
   });
-  assert.equal(missing, null);
+  assert.equal(fastPath.primaryRoot, path.resolve(primary));
+  assert.equal(fastPath.source, "git-entry-fast-path");
+  assert.equal(execCalls, 0);
+
+  // Absolute common dir printed from a linked worktree (status.go:73-81).
+  const absolute = await resolvePrimaryRepoRoot(noGitRoot, {
+    execFileImpl: async () => ({ stdout: `${path.join(primary, ".git")}\n` }),
+  });
+  assert.equal(absolute.primaryRoot, path.resolve(primary));
+  assert.equal(absolute.source, "git-common-dir");
+
+  // Relative ".git" printed from the primary checkout itself.
+  const relative = await resolvePrimaryRepoRoot(noGitRoot, {
+    execFileImpl: async () => ({ stdout: ".git\n" }),
+  });
+  assert.equal(relative.primaryRoot, path.resolve(noGitRoot));
+  assert.equal(relative.source, "git-common-dir");
+
+  // Unusable output or failing git degrades to undefined (caller falls back).
+  assert.equal(
+    await resolvePrimaryRepoRoot(noGitRoot, {
+      execFileImpl: async () => ({ stdout: "refs/heads/main" }),
+    }),
+    undefined
+  );
+  assert.equal(
+    await resolvePrimaryRepoRoot(noGitRoot, {
+      execFileImpl: async () => {
+        throw new Error("git failed");
+      },
+    }),
+    undefined
+  );
+  assert.equal(
+    await resolvePrimaryRepoRoot(noGitRoot, {
+      execFileImpl: async () => ({ stdout: "line1\nline2" }),
+    }),
+    undefined
+  );
+
+  // git binary absent -> undefined.
+  assert.equal(
+    await resolvePrimaryRepoRoot(noGitRoot, {
+      gitBinaryPath: "definitely-not-a-real-git-binary-xyz",
+    }),
+    undefined
+  );
+});
+
+test("linked-worktree session reads quota state from the CLI's primary root", async (t) => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+  const { execFileSync } = await import("node:child_process");
+  const os = await import("node:os");
+  try {
+    execFileSync("git", ["--version"], { stdio: "ignore" });
+  } catch {
+    t.skip("git is unavailable; primary-root fixture cannot run");
+    return;
+  }
+  const base = mkdtempSync(path.join(os.tmpdir(), "koality-worktree-"));
+  t.after(async () => {
+    rmSync(base, { recursive: true, force: true });
+  });
+  const primary = path.join(base, "primary");
+  const worktree = path.join(base, "wt");
+  mkdirSync(primary, { recursive: true });
+  const run = (args, cwd) => execFileSync("git", args, { cwd, stdio: "ignore" });
+  run(["init"], primary);
+  run(["-c", "user.name=koality-test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "init"], primary);
+  run(["worktree", "add", "-b", "quota-fix-branch", worktree], primary);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  mkdirSync(path.join(primary, "scratch"), { recursive: true });
+  writeFileSync(
+    path.join(primary, "scratch", "quota_state.json"),
+    JSON.stringify({ exhausted: true, reset_at: nowSec + 600 }),
+    "utf8"
+  );
+
+  // The CLI resolves the primary root; the IDE must too.
+  const resolution = await resolvePrimaryRepoRoot(worktree);
+  assert.ok(resolution);
+  assert.equal(path.resolve(resolution.primaryRoot), path.resolve(primary));
+
+  const viaWorktree = await readSecondaryQuotaState(worktree, { nowSec });
+  assert.equal(viaWorktree.rootSource, "primary-repo-root");
+  assert.deepEqual(viaWorktree.state, { exhausted: true, remainingSec: 600 });
+
+  // The naive workspace-root lookup (the pre-fix behavior) misses the state:
+  // the worktree itself has no scratch/quota_state.json.
+  const naive = await readSecondaryQuotaState(worktree, {
+    nowSec,
+    resolvePrimaryRoot: async () => undefined,
+  });
+  assert.equal(naive.rootSource, "workspace-root-fallback");
+  assert.equal(naive.state, null);
+});
+
+test("git-absent fallback reads quota state from the contained workspace root", async (t) => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+  const os = await import("node:os");
+  const root = mkdtempSync(path.join(os.tmpdir(), "koality-fallback-"));
+  t.after(async () => {
+    rmSync(root, { recursive: true, force: true });
+  });
+  mkdirSync(path.join(root, "scratch"), { recursive: true });
+  const nowSec = 5_000;
+  writeFileSync(
+    path.join(root, "scratch", "quota_state.json"),
+    JSON.stringify({ exhausted: true, reset_at: nowSec + 600 }),
+    "utf8"
+  );
+  const result = await readSecondaryQuotaState(root, {
+    nowSec,
+    gitBinaryPath: "definitely-not-a-real-git-binary-xyz",
+  });
+  assert.equal(result.rootSource, "workspace-root-fallback");
+  assert.deepEqual(result.state, { exhausted: true, remainingSec: 600 });
 });
 
 // ---------------------------------------------------------------------------

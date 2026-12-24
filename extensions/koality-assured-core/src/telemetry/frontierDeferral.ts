@@ -12,10 +12,11 @@
  *   `harness deferral` command (internal/commands/deferral.go): secondary 429
  *   exhaustion is recorded via `--record-429 <seconds>` into
  *   `<primary repo root>/scratch/quota_state.json`
- *   (`getQuotaStatePath`, deferral.go:126-132; `recordSecondaryExhaustion`,
- *   deferral.go:134-153) and read back by `checkSecondaryAvailability`
- *   (deferral.go:165-187): `{exhausted: true, reset_at: <unix seconds>}` with
- *   the fallback target "Gemini 3.8 Flash (High)" (deferral.go:262-272).
+ *   (`getQuotaStatePath`, deferral.go:126-132, resolving via
+ *   `git.GetPrimaryRepoRoot`; `recordSecondaryExhaustion`, deferral.go:134-153)
+ *   and read back by `checkSecondaryAvailability` (deferral.go:165-187):
+ *   `{exhausted: true, reset_at: <unix seconds>}` with the fallback target
+ *   "Gemini 3.8 Flash (High)" (deferral.go:262-272).
  *
  * The IDE therefore distinguishes two states:
  * - generic_failure: the ACP-only signal. Badge + notice WITHOUT any
@@ -26,12 +27,33 @@
  *   (never on a timer). The notice names the CLI's fallback target and
  *   attributes the signal to the CLI's quota state file.
  *
+ * Primary-root resolution mirrors the CLI's `git.GetPrimaryRepoRoot`
+ * (internal/git/status.go:38-90): the quota state lives under the PRIMARY
+ * repository root, so in a linked-worktree session the IDE resolves
+ * `git rev-parse --git-common-dir` from the workspace root and reads under
+ * the common dir's parent. When git is absent or the common dir is
+ * unresolvable, the read falls back to the workspace-root path (documented
+ * degradation; the fallback is equally bounded and path-contained).
+ *
+ * Physical discipline for the read matches the worktree/merge hardening
+ * (agentTaskSpawnService.ts / worktreeDocumentProvider.ts): every existing
+ * ancestor is probed with lstat so reparse points (symlinks/junctions) are
+ * refused, and the deepest existing ancestor must physically resolve inside
+ * the resolved root (case-folded on Windows). The file itself is read with a
+ * single fixed 4,096-byte buffer; a read that fills the buffer is treated as
+ * oversized and never parsed.
+ *
  * Recovery: both badges clear after the next successful turn (end_turn).
  * The IDE never mutates the CLI's quota state and implements no breaker of
  * its own (it issues no provider requests itself).
  */
 
 import path from "node:path";
+import { lstatSync, realpathSync, statSync } from "node:fs";
+import {
+  buildScrubbedEnv,
+  resolveSafeBinaryPath,
+} from "../acp/processTree.ts";
 
 /** Fallback target mirrored from `harness deferral` (deferral.go:265). */
 export const FRONTIER_FALLBACK_MODEL_LABEL = "Gemini 3.8 Flash (High)";
@@ -41,8 +63,14 @@ export const ACP_PROVIDER_FAILURE_MESSAGE = "provider request failed";
 
 /** Relative location the CLI records 429 lockouts into (deferral.go:126-132). */
 export const QUOTA_STATE_RELATIVE_PATH = path.join("scratch", "quota_state.json");
-/** Bounded read cap for the quota state file. */
+/**
+ * Bounded read cap in BYTES (a fixed buffer; never proportional to file size).
+ * A file whose first read fills the cap is refused as oversized.
+ */
 export const MAX_QUOTA_STATE_BYTES = 4_096;
+/** Bounded stdout cap for the git common-dir probe. */
+export const MAX_GIT_PROBE_BUFFER_BYTES = 4_096;
+export const DEFAULT_GIT_PROBE_TIMEOUT_MS = 5_000;
 
 export const GENERIC_PROVIDER_FAILURE_NOTICE =
   "Frontier provider request failed upstream. The harness ACP adapter reports every " +
@@ -123,11 +151,22 @@ export interface SecondaryQuotaState {
   readonly remainingSec: number;
 }
 
+export interface QuotaStateReadResult {
+  readonly state: SecondaryQuotaState | null;
+  /** Static, path-free reason when the state could not be determined. */
+  readonly degradeReason?: string;
+  /** How the root for the quota-state lookup was resolved (diagnostics only). */
+  readonly rootSource: "primary-repo-root" | "workspace-root-fallback";
+}
+
 /**
  * Parses the CLI's quota state file with `checkSecondaryAvailability`
- * semantics (deferral.go:165-187): `exhausted: false` or an elapsed
- * `reset_at` both mean available; an active lockout reports the remaining
- * seconds. Returns null for unreadable/garbage content.
+ * semantics (deferral.go:179-186): `now := float64(time.Now().Unix())` is an
+ * INTEGER second count and `remaining := int(reset_at - now)` truncates, so
+ * the IDE mirrors that arithmetic exactly (floor the current second, then
+ * truncate the difference) - never Math.round, which could clear a badge up
+ * to half a second early. `exhausted: false` or an elapsed `reset_at` both
+ * mean available. Returns null for unreadable/garbage content.
  */
 export function parseSecondaryQuotaState(
   text: string,
@@ -153,7 +192,9 @@ export function parseSecondaryQuotaState(
   if (Number.isNaN(resetAt)) {
     return { exhausted: false, remainingSec: 0 };
   }
-  const remaining = Math.round(resetAt - nowSec);
+  // Mirror deferral.go:179-186: integer-second now, truncated difference.
+  const nowInt = Math.floor(nowSec);
+  const remaining = Math.trunc(resetAt - nowInt);
   if (remaining <= 0) {
     // Elapsed lockout: the CLI clears it lazily on its next read.
     return { exhausted: false, remainingSec: 0 };
@@ -162,56 +203,323 @@ export function parseSecondaryQuotaState(
 }
 
 /**
- * Resolves `<workspaceRoot>/scratch/quota_state.json` with a containment
- * check so the read can never escape the workspace root.
+ * Resolves `<root>/scratch/quota_state.json` with a containment
+ * check so the lexical path can never escape the resolved root.
  */
-export function resolveQuotaStatePath(workspaceRoot: string): string | undefined {
-  const trimmed = workspaceRoot.trim();
+export function resolveQuotaStatePath(root: string): string | undefined {
+  const trimmed = root.trim();
   if (trimmed === "") {
     return undefined;
   }
-  const root = path.resolve(trimmed);
-  const candidate = path.resolve(root, QUOTA_STATE_RELATIVE_PATH);
-  const rel = path.relative(root, candidate);
+  const resolvedRoot = path.resolve(trimmed);
+  const candidate = path.resolve(resolvedRoot, QUOTA_STATE_RELATIVE_PATH);
+  const rel = path.relative(resolvedRoot, candidate);
   if (rel.startsWith("..") || path.isAbsolute(rel)) {
     return undefined;
   }
   return candidate;
 }
 
-export type SecondaryQuotaReadFile = (filePath: string) => Promise<string>;
+function canonicalKey(targetPath: string): string {
+  const stripped = targetPath.length > 1 ? targetPath.replace(/[\\/]+$/, "") : targetPath;
+  return process.platform === "win32" ? stripped.toLowerCase() : stripped;
+}
 
-async function defaultReadFile(filePath: string): Promise<string> {
-  const { readFile } = await import("node:fs/promises");
-  return readFile(filePath, "utf8");
+function isPhysicallyWithin(child: string, parent: string): boolean {
+  const childKey = canonicalKey(child);
+  const parentKey = canonicalKey(parent);
+  if (childKey.length === 0 || parentKey.length === 0) {
+    return false;
+  }
+  if (childKey === parentKey) {
+    return true;
+  }
+  return childKey.startsWith(`${parentKey}${path.sep}`);
+}
+
+interface ExistingPathEntry {
+  readonly physical: string;
+  readonly isReparsePoint: boolean;
 }
 
 /**
- * Bounded, path-contained read of the CLI's quota state. Failure events only
- * (the caller invokes this in its failure path, never on a timer); any I/O
- * error degrades to null ("no quota signal").
+ * Resolves the deepest existing ancestor of `target` to its physical
+ * (realpath) location so junctions, symlinks, and `..` hops are detected
+ * even when the final path does not exist yet. The entry itself is probed
+ * with lstat so reparse points (symlinks/junctions on Windows, symlinks on
+ * POSIX) are reported explicitly. Same discipline as the worktree spawn
+ * hardening (agentTaskSpawnService.ts).
+ */
+function deepestExistingEntry(target: string): ExistingPathEntry {
+  let current = target;
+  for (;;) {
+    let info;
+    try {
+      info = lstatSync(current);
+    } catch {
+      info = undefined;
+    }
+    if (info) {
+      let physical = current;
+      try {
+        physical = realpathSync(current);
+      } catch {
+        // Keep the lexical path when the entry cannot be resolved (e.g. a
+        // dangling reparse point); the reparse check below still applies.
+      }
+      return { physical, isReparsePoint: info.isSymbolicLink() };
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return { physical: current, isReparsePoint: false };
+    }
+    current = parent;
+  }
+}
+
+/**
+ * Physical pre-flight for the quota-state read: the resolved root must be
+ * physically resolvable, no ancestor (including the file itself) may be a
+ * reparse point, and the deepest existing ancestor must physically resolve
+ * inside the root. Reasons are static and path-free (safe for UI surfaces).
+ */
+function validatePhysicalForRead(
+  root: string,
+  target: string
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  let rootPhysical: string;
+  try {
+    rootPhysical = realpathSync(root);
+  } catch {
+    return { ok: false, reason: "quota state root could not be physically resolved; refusing to read" };
+  }
+  const entry = deepestExistingEntry(target);
+  if (entry.isReparsePoint) {
+    return {
+      ok: false,
+      reason: "quota state path is a reparse point (symlink/junction); refusing to read through redirected paths",
+    };
+  }
+  if (!isPhysicallyWithin(entry.physical, rootPhysical)) {
+    return {
+      ok: false,
+      reason: "quota state path physically resolves outside the resolved root; refusing to read",
+    };
+  }
+  return { ok: true };
+}
+
+type GitProbeExecFile = (
+  file: string,
+  args: readonly string[],
+  options: {
+    cwd: string;
+    env: Record<string, string>;
+    shell: false;
+    windowsHide: true;
+    timeout: number;
+    maxBuffer: number;
+    encoding: "utf8";
+  }
+) => Promise<{ stdout: string | Buffer; stderr: string | Buffer }>;
+
+async function defaultGitExecFile(
+  file: string,
+  args: readonly string[],
+  options: Parameters<GitProbeExecFile>[2]
+): Promise<{ stdout: string | Buffer; stderr: string | Buffer }> {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  return (promisify(execFile)(file, [...args], options) as unknown as Promise<{
+    stdout: string | Buffer;
+    stderr: string | Buffer;
+  }>);
+}
+
+export interface PrimaryRootResolution {
+  readonly primaryRoot: string;
+  readonly source: "git-entry-fast-path" | "git-common-dir";
+}
+
+/**
+ * Resolves the CLI's PRIMARY repository root the way `GetPrimaryRepoRoot`
+ * does (internal/git/status.go:38-90): fast path `<root>/.git` directory
+ * (status.go:49-53), otherwise the hardened
+ * `git rev-parse --git-common-dir` probe (status.go:73-81) with the common
+ * dir's parent as the primary root. Returns undefined when git is absent or
+ * the common dir is unresolvable so the caller can fall back to the
+ * workspace root (documented degradation). The probe runs the git binary
+ * resolved through the CWE-426 hardening with `shell: false`, a scrubbed
+ * environment, and bounded output.
+ */
+export async function resolvePrimaryRepoRoot(
+  workspaceRoot: string,
+  options?: {
+    readonly gitBinaryPath?: string;
+    readonly pathEnv?: string;
+    readonly timeoutMs?: number;
+    readonly execFileImpl?: GitProbeExecFile;
+  }
+): Promise<PrimaryRootResolution | undefined> {
+  const resolvedRoot = path.resolve(workspaceRoot.trim());
+
+  // Fast path (status.go:49-53): a `.git` directory here means this IS the
+  // primary checkout.
+  try {
+    const gitEntry = statSync(path.join(resolvedRoot, ".git"));
+    if (gitEntry.isDirectory()) {
+      return { primaryRoot: resolvedRoot, source: "git-entry-fast-path" };
+    }
+  } catch {
+    // Not the primary checkout (or unreadable): continue to the git probe.
+  }
+
+  let gitBinary: string;
+  try {
+    gitBinary = resolveSafeBinaryPath(options?.gitBinaryPath ?? "git", options?.pathEnv);
+  } catch {
+    return undefined;
+  }
+  const execFileImpl = options?.execFileImpl ?? defaultGitExecFile;
+  let stdout: string;
+  try {
+    const result = await execFileImpl(gitBinary, ["rev-parse", "--git-common-dir"], {
+      cwd: resolvedRoot,
+      env: buildScrubbedEnv(undefined, []),
+      shell: false,
+      windowsHide: true,
+      timeout:
+        typeof options?.timeoutMs === "number" && Number.isFinite(options?.timeoutMs) && options.timeoutMs > 0
+          ? Math.floor(options.timeoutMs)
+          : DEFAULT_GIT_PROBE_TIMEOUT_MS,
+      maxBuffer: MAX_GIT_PROBE_BUFFER_BYTES,
+      encoding: "utf8",
+    });
+    stdout = typeof result.stdout === "string" ? result.stdout : result.stdout.toString("utf8");
+  } catch {
+    return undefined;
+  }
+  const commonDirRaw = stdout.trim();
+  if (commonDirRaw === "" || commonDirRaw.includes("\n") || commonDirRaw.includes("\0")) {
+    return undefined;
+  }
+  let commonDir = commonDirRaw;
+  if (!path.isAbsolute(commonDir)) {
+    commonDir = path.join(resolvedRoot, commonDir);
+  }
+  commonDir = path.normalize(commonDir);
+  if (path.basename(commonDir) !== ".git") {
+    // Unexpected common-dir shape (e.g. bare checkout); degrade to the
+    // caller's fallback rather than guess a primary root.
+    return undefined;
+  }
+  const primaryRoot = path.dirname(commonDir);
+  if (primaryRoot === commonDir || primaryRoot.length === 0) {
+    return undefined;
+  }
+  return { primaryRoot, source: "git-common-dir" };
+}
+
+/**
+ * Single bounded read of the quota-state file: `fs.open` + one `read` into a
+ * fixed 4,096-byte buffer (allocation never scales with file size). A first
+ * read that fills the cap means the file is oversized -> refuse WITHOUT
+ * parsing truncated JSON.
+ */
+async function readBoundedQuotaStateFile(
+  filePath: string
+): Promise<{ readonly ok: true; readonly text: string } | { readonly ok: false; readonly reason: string }> {
+  let handle: import("node:fs/promises").FileHandle;
+  try {
+    const { open } = await import("node:fs/promises");
+    handle = await open(filePath, "r");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return {
+      ok: false,
+      reason: code === "ENOENT" ? "quota state file not found" : "quota state file unreadable",
+    };
+  }
+  const buffer = Buffer.alloc(MAX_QUOTA_STATE_BYTES);
+  try {
+    const { bytesRead } = await handle.read(buffer, 0, MAX_QUOTA_STATE_BYTES, 0);
+    if (bytesRead === MAX_QUOTA_STATE_BYTES) {
+      return {
+        ok: false,
+        reason: "quota state file fills the bounded read cap; treating as oversized and refusing to parse",
+      };
+    }
+    return { ok: true, text: buffer.toString("utf8", 0, bytesRead) };
+  } catch {
+    return { ok: false, reason: "quota state file unreadable" };
+  } finally {
+    try {
+      await handle.close();
+    } catch {
+      // Closing an already-broken handle must not mask the read outcome.
+    }
+  }
+}
+
+/**
+ * Bounded, path-contained read of the CLI's quota state, rooted at the
+ * CLI's PRIMARY repository root (falling back to the workspace root when
+ * git is unavailable). Failure events only (the caller invokes this in its
+ * failure path, never on a timer); every degradation returns a null state
+ * plus a static, path-free reason ("no quota signal").
  */
 export async function readSecondaryQuotaState(
   workspaceRoot: string,
   options?: {
     readonly nowSec?: number;
-    readonly readFileImpl?: SecondaryQuotaReadFile;
+    /**
+     * Test seam replacing the git-based primary-root resolution. When
+     * omitted, the CLI-faithful `resolvePrimaryRepoRoot` probe runs and the
+     * read falls back to the workspace root when git is unavailable.
+     */
+    readonly resolvePrimaryRoot?: (workspaceRoot: string) => Promise<string | undefined>;
+    readonly gitBinaryPath?: string;
+    readonly pathEnv?: string;
   }
-): Promise<SecondaryQuotaState | null> {
-  const quotaPath = resolveQuotaStatePath(workspaceRoot);
-  if (!quotaPath) {
-    return null;
+): Promise<QuotaStateReadResult> {
+  if (workspaceRoot.trim() === "") {
+    return { state: null, degradeReason: "no workspace root", rootSource: "workspace-root-fallback" };
   }
-  const readFileImpl = options?.readFileImpl ?? defaultReadFile;
-  let text: string;
+  let primaryRoot: string | undefined;
   try {
-    text = await readFileImpl(quotaPath);
+    primaryRoot = options?.resolvePrimaryRoot
+      ? await options.resolvePrimaryRoot(workspaceRoot)
+      : (await resolvePrimaryRepoRoot(workspaceRoot, {
+          gitBinaryPath: options?.gitBinaryPath,
+          pathEnv: options?.pathEnv,
+        }))?.primaryRoot;
   } catch {
-    return null;
+    primaryRoot = undefined;
+  }
+  const root = primaryRoot ?? path.resolve(workspaceRoot.trim());
+  const rootSource: QuotaStateReadResult["rootSource"] = primaryRoot
+    ? "primary-repo-root"
+    : "workspace-root-fallback";
+
+  const quotaPath = resolveQuotaStatePath(root);
+  if (!quotaPath) {
+    return { state: null, degradeReason: "quota state path escapes the resolved root", rootSource };
+  }
+  const physical = validatePhysicalForRead(root, quotaPath);
+  if (!physical.ok) {
+    return { state: null, degradeReason: physical.reason, rootSource };
+  }
+  const file = await readBoundedQuotaStateFile(quotaPath);
+  if (!file.ok) {
+    return { state: null, degradeReason: file.reason, rootSource };
   }
   const nowSec =
     typeof options?.nowSec === "number" && Number.isFinite(options.nowSec)
       ? options.nowSec
       : Date.now() / 1000;
-  return parseSecondaryQuotaState(text, nowSec);
+  const parsed = parseSecondaryQuotaState(file.text, nowSec);
+  if (!parsed) {
+    return { state: null, degradeReason: "quota state file is not parseable", rootSource };
+  }
+  return { state: parsed, rootSource };
 }

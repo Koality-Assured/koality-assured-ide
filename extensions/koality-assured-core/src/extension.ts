@@ -98,6 +98,8 @@ import {
   isDeferralRecoveryStopReason,
   readSecondaryQuotaState,
   withSecondaryQuotaState,
+  type QuotaStateReadResult,
+  type SecondaryQuotaState,
 } from "./telemetry/frontierDeferral.ts";import {
   resolveVscodeApi,
   type Disposable,
@@ -1449,11 +1451,13 @@ export async function activate(
           // Quota check happens on failure events ONLY (never on a timer):
           // the ACP error carries no quota signal, so the deferral-specific
           // badge requires the CLI's scratch/quota_state.json lockout.
-          const quota =
+          const quotaRead =
             failure.kind === "generic_failure"
-              ? await readSecondaryQuotaState(resolveWorkspaceRoot()).catch(() => null)
-              : null;
-          const resolved = withSecondaryQuotaState(failure, quota);
+              ? await readSecondaryQuotaState(resolveWorkspaceRoot()).catch(
+                  (): QuotaStateReadResult => ({ state: null, rootSource: "workspace-root-fallback" })
+                )
+              : { state: null as SecondaryQuotaState | null, rootSource: "workspace-root-fallback" as const };
+          const resolved = withSecondaryQuotaState(failure, quotaRead.state);
           const notice =
             resolved.kind === "quota_deferred" || resolved.kind === "generic_failure"
               ? resolved.notice
