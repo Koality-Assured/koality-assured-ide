@@ -38,6 +38,31 @@ export interface ChatViewLimits {
   readonly maxMilestoneChars?: number;
 }
 
+export interface DiffSummaryHunk {
+  readonly type: string;
+  readonly oldStart: number;
+  readonly newStart: number;
+  readonly preview: string;
+}
+
+/** Structured, already-bounded diff summary surfaced from the overlay worker. */
+export interface DiffSummaryPayload {
+  readonly fileKey: string;
+  readonly runIndex: number;
+  readonly final: boolean;
+  readonly degraded: boolean;
+  readonly insertions: number;
+  readonly deletions: number;
+  readonly hunkCount: number;
+  readonly hunks: readonly DiffSummaryHunk[];
+  readonly diagnosticsSuppressed: boolean;
+  readonly diagnosticsStable: boolean;
+}
+
+export const DIFF_SUMMARY_MAX_HUNKS = 8;
+export const DIFF_SUMMARY_MAX_PREVIEW_CHARS = 160;
+export const DIFF_SUMMARY_MAX_FILE_KEY_CHARS = 120;
+
 export const DEFAULT_CHAT_MAX_MESSAGES = 200;
 export const DEFAULT_CHAT_MAX_MESSAGE_CHARS = 32_768;
 export const DEFAULT_CHAT_MAX_TRANSCRIPT_CHARS = 512_000;
@@ -329,6 +354,41 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     }
   }
 
+  /**
+   * Posts a bounded live diff summary (counts + hunk previews) from the
+   * streaming overlay worker. High-frequency: rendered into an aria-hidden
+   * region per the screen-reader audio-flooding mitigation.
+   */
+  postDiffSummary(payload: DiffSummaryPayload): void {
+    const fileKey = this.clampText(
+      typeof payload.fileKey === "string" ? payload.fileKey : "",
+      DIFF_SUMMARY_MAX_FILE_KEY_CHARS,
+    );
+    const hunks = (Array.isArray(payload.hunks) ? payload.hunks : [])
+      .slice(0, DIFF_SUMMARY_MAX_HUNKS)
+      .map((hunk) => ({
+        type: String(hunk?.type ?? "changed"),
+        oldStart: Number(hunk?.oldStart) || 0,
+        newStart: Number(hunk?.newStart) || 0,
+        preview: this.clampText(String(hunk?.preview ?? ""), DIFF_SUMMARY_MAX_PREVIEW_CHARS),
+      }));
+    if (this.view) {
+      void this.view.webview.postMessage({
+        type: "diffSummary",
+        fileKey,
+        runIndex: Number(payload.runIndex) || 0,
+        final: payload.final === true,
+        degraded: payload.degraded === true,
+        insertions: Math.max(0, Number(payload.insertions) || 0),
+        deletions: Math.max(0, Number(payload.deletions) || 0),
+        hunkCount: Math.max(0, Number(payload.hunkCount) || 0),
+        hunks,
+        diagnosticsSuppressed: payload.diagnosticsSuppressed === true,
+        diagnosticsStable: payload.diagnosticsStable === true,
+      });
+    }
+  }
+
   refreshHtml(): void {
     if (!this.view) {
       return;
@@ -460,6 +520,15 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       background: var(--vscode-textBlockQuote-background, rgba(127, 127, 127, 0.1));
       min-height: 24px;
     }
+    .diff-summary {
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      padding: 4px 8px;
+      color: var(--vscode-descriptionForeground, #9d9d9d);
+      min-height: 0;
+    }
     .composer {
       display: flex;
       flex-direction: column;
@@ -535,6 +604,10 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     <div id="stream-output" class="stream-output" aria-hidden="true">${escapeHtml(streamText)}</div>
   </section>
 
+  <section aria-label="Streaming diff overlay summary">
+    <div id="diff-summary" class="diff-summary" aria-hidden="true"></div>
+  </section>
+
   <form id="composer-form" class="composer">
     <label for="prompt-input" class="composer-label">Prompt</label>
     <textarea id="prompt-input" name="prompt" placeholder="Ask Koality Harness or enter a slash command..."></textarea>
@@ -557,6 +630,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       const cancelBtn = document.getElementById("cancel-btn");
       const transcript = document.getElementById("transcript");
       const streamOutput = document.getElementById("stream-output");
+      const diffSummary = document.getElementById("diff-summary");
       const milestoneRegion = document.getElementById("status-milestones");
       const milestoneHint = document.querySelector(".milestone-hint");
       const MAX_TRANSCRIPT_NODES = ${this.maxMessages};
@@ -713,6 +787,28 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
         } else if (msg.type === "streamClear" && streamOutput) {
           streamOutput.textContent = "";
           streamTruncated = false;
+          if (diffSummary) {
+            diffSummary.textContent = "";
+          }
+        } else if (msg.type === "diffSummary" && diffSummary && typeof msg.fileKey === "string") {
+          const lines = [
+            "[diff] " + msg.fileKey +
+              " +" + (typeof msg.insertions === "number" ? msg.insertions : 0) +
+              " -" + (typeof msg.deletions === "number" ? msg.deletions : 0) +
+              " (" + (typeof msg.hunkCount === "number" ? msg.hunkCount : 0) + " hunk(s))" +
+              (msg.degraded ? " [degraded]" : "") +
+              (msg.final ? " [final]" : "") +
+              " diagnostics: " + (msg.diagnosticsSuppressed ? "suppressed (streaming)" : "flowing"),
+          ];
+          const boundedHunks = Array.isArray(msg.hunks) ? msg.hunks.slice(0, 8) : [];
+          for (const hunk of boundedHunks) {
+            if (hunk && typeof hunk.preview === "string") {
+              lines.push(
+                "  #" + hunk.type + " @" + hunk.oldStart + "->" + hunk.newStart + " " + hunk.preview
+              );
+            }
+          }
+          diffSummary.textContent = lines.join("\\n");
         }
       });
     })();

@@ -93,6 +93,10 @@
         "title": "Koality: Spawn Agent Task Worktree"
       },
       {
+        "command": "koality.openSemanticMerge",
+        "title": "Koality: Open Semantic Merge Canvas (Base/Ours/Theirs/Resolution)"
+      },
+      {
         "command": "koality.cancelTurn",
         "title": "Koality: Cancel Active Agent Turn"
       },

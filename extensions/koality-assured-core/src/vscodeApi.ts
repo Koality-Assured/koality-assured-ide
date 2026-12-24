@@ -89,6 +89,18 @@ export interface WebviewViewProvider {
   ): void | Promise<void>;
 }
 
+export interface WebviewPanelLike {
+  readonly webview: Webview;
+  title?: string;
+  dispose(): void;
+  onDidDispose?: Event<void>;
+}
+
+export type WebviewPanelShowOptions = {
+  readonly viewColumn?: unknown;
+  readonly preserveFocus?: boolean;
+};
+
 export const StatusBarAlignment = {
   Left: 1,
   Right: 2,
@@ -221,6 +233,11 @@ export interface VscodeApi {
     ): Promise<unknown>;
     onDidChangeActiveTextEditor?: Event<TextEditorLike | undefined>;
     onDidChangeVisibleTextEditors?: Event<readonly TextEditorLike[]>;
+    createWebviewPanel?(
+      viewType: string,
+      title: string,
+      showOptions?: WebviewPanelShowOptions
+    ): WebviewPanelLike | undefined;
   };
   readonly commands: {
     registerCommand(command: string, callback: (...args: unknown[]) => unknown): Disposable;

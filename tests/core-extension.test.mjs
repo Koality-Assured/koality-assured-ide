@@ -224,6 +224,7 @@ test("koality-assured-core package.json manifest matches requirements", () => {
       "koality.refreshWorktrees",
       "koality.openWorktreeFile",
       "koality.spawnAgentTask",
+      "koality.openSemanticMerge",
       "koality.cancelTurn",
       "koality.switchSession",
       "koality.newSession",

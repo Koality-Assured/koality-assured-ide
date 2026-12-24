@@ -48,6 +48,23 @@ import {
   spawnAgentTask,
 } from "./worktrees/agentTaskSpawnService.ts";
 import type { AgentTaskSpawnResult } from "./worktrees/agentTaskSpawnService.ts";
+import { StreamingDiffService } from "./diffs/streamingDiffService.ts";
+import type { StreamingDiffEntryResult } from "./diffs/streamingDiffService.ts";
+import { applyMergeToFile, MergeApplyError } from "./diffs/mergeApply.ts";
+import {
+  mergeThreeWay,
+  resolveConflicts,
+  type MergeResolutionChoice,
+  type ThreeWayMergeResult,
+} from "./diffs/threeWayMerge.ts";
+import {
+  ChatViewProvider,
+  DEFAULT_CHAT_MAX_STREAM_CHARS,
+  type ChatMessage,
+  type DiffSummaryPayload,
+} from "./views/chatViewProvider.ts";
+import { SemanticMergePanel } from "./views/mergeViewProvider.ts";
+import type { MergeViewState } from "./views/mergeViewProvider.ts";
 import { WorktreeClaimWatcher } from "./worktrees/claimWatcher.ts";
 import {
   computeClaimContention,
@@ -57,11 +74,6 @@ import {
   buildWorktreeVirtualUriString,
   WorktreeDocumentService,
 } from "./worktrees/worktreeDocumentProvider.ts";
-import {
-  ChatViewProvider,
-  DEFAULT_CHAT_MAX_STREAM_CHARS,
-  type ChatMessage,
-} from "./views/chatViewProvider.ts";
 import { SpokeHubViewProvider, type SpokeEntry } from "./views/spokeHubViewProvider.ts";
 import { VaultViewProvider } from "./views/vaultViewProvider.ts";
 import { WorktreeViewProvider } from "./views/worktreeViewProvider.ts";
@@ -123,6 +135,8 @@ export interface ActivatedExtension {
   readonly spokeManager: SpokeManagerService;
   readonly worktreeDiscovery: WorktreeDiscoveryService;
   readonly worktreeDocumentService: WorktreeDocumentService;
+  readonly streamingDiff: StreamingDiffService;
+  readonly semanticMergePanel: SemanticMergePanel;
   readonly agentHost?: HarnessAgentHostService;
   readonly agentCapabilities?: AcpAgentCapabilities;
   readonly initializeResult?: Record<string, unknown>;
@@ -582,6 +596,9 @@ export async function activate(
       clearTimeout(turn.cancelGraceTimer);
       turn.cancelGraceTimer = undefined;
     }
+    if (overlayKey) {
+      cancelTurnOverlay();
+    }
     if (activeTurn?.token === turn.token) {
       activeTurn = undefined;
       chatViewProvider.setTurnActive(false);
@@ -632,6 +649,71 @@ export async function activate(
       { maxStreamChars: maxAssistantTurnChars }
     )
   );
+
+  const toDiffSummaryPayload = (result: StreamingDiffEntryResult): DiffSummaryPayload => ({
+    fileKey: result.fileKey,
+    runIndex: result.runIndex,
+    final: result.final,
+    degraded: result.degraded,
+    insertions: result.insertions,
+    deletions: result.deletions,
+    hunkCount: result.hunks.length,
+    hunks: result.hunks.map((hunk) => ({
+      type: hunk.type,
+      oldStart: hunk.oldStart,
+      newStart: hunk.newStart,
+      preview: (hunk.newLines[0] ?? hunk.oldLines[0] ?? "").slice(0, 160),
+    })),
+    diagnosticsSuppressed: result.diagnostics.suppressed,
+    diagnosticsStable: result.diagnostics.stable,
+  });
+
+  const streamingDiff = trackDisposable(
+    context,
+    new StreamingDiffService({
+      onResult: (result) => {
+        if (!disposed) {
+          chatViewProvider.postDiffSummary(toDiffSummaryPayload(result));
+        }
+      },
+    })
+  );
+
+  // Speculative overlay wiring: each agent turn streams its edit text into a
+  // bounded overlay keyed by the turn token; the throttled background diff
+  // worker compares against the previous assistant turn's final text. The
+  // turn/cancel state machine is untouched: overlay lifecycle is derived
+  // purely from existing events.
+  let lastAssistantTurnText = "";
+  let overlayKey: string | undefined;
+  const beginTurnOverlay = (): void => {
+    if (overlayKey) {
+      streamingDiff.cancelEdit(overlayKey);
+    }
+    overlayKey = `turn:${activeTurn?.token ?? 0}`;
+    streamingDiff.beginEdit(overlayKey, lastAssistantTurnText);
+  };
+  const appendTurnOverlay = (text: string): void => {
+    if (overlayKey && text.length > 0) {
+      streamingDiff.appendEdit(overlayKey, text);
+    }
+  };
+  const endTurnOverlay = (finalText: string): void => {
+    if (!overlayKey) {
+      return;
+    }
+    if (finalText.length > 0) {
+      lastAssistantTurnText = finalText;
+    }
+    streamingDiff.endEdit(overlayKey);
+    overlayKey = undefined;
+  };
+  const cancelTurnOverlay = (): void => {
+    if (overlayKey) {
+      streamingDiff.cancelEdit(overlayKey);
+      overlayKey = undefined;
+    }
+  };
 
   const syncSessionToUi = (preferredSessionId?: string | null): void => {
     const candidateId =
@@ -738,6 +820,7 @@ export async function activate(
             }
           }
           chatViewProvider.appendStreamChunk(text);
+          appendTurnOverlay(text);
         }
         break;
       }
@@ -751,6 +834,16 @@ export async function activate(
       case "tool_call":
       case "tool_call_update": {
         chatViewProvider.postMilestone(formatToolMilestone(update));
+        // Tool-call edit content blocks also feed the speculative overlay so
+        // streamed file edits produce live hunks (bounded, session-scoped).
+        if (Array.isArray(update.content)) {
+          for (const block of update.content) {
+            const blockText = extractTextContent(block);
+            if (blockText.length > 0) {
+              appendTurnOverlay(blockText);
+            }
+          }
+        }
         break;
       }
       case "plan_update": {
@@ -813,6 +906,152 @@ export async function activate(
       roots.push(explicitAcpCwd);
     }
     return roots;
+  };
+
+  // --- Semantic 3-way merge canvas (Slice 9) -------------------------------
+
+  const semanticMergePanel = trackDisposable(
+    context,
+    new SemanticMergePanel(vscode, {
+      onResolve: (conflictIndex, choice) => {
+        applyMergeChoice(conflictIndex, choice);
+      },
+      onApply: async () => {
+        await applyMergeResolutionInternal();
+      },
+    })
+  );
+
+  interface PendingSemanticMerge {
+    readonly merge: ThreeWayMergeResult;
+    readonly baseText: string;
+    readonly oursText: string;
+    readonly theirsText: string;
+    readonly label: string;
+    readonly filePath: string | undefined;
+    readonly choices: Map<number, MergeResolutionChoice>;
+  }
+
+  let pendingMerge: PendingSemanticMerge | undefined;
+
+  const buildMergeViewState = (applyError?: string): MergeViewState => {
+    const pending = pendingMerge;
+    if (!pending) {
+      return {
+        merge: { mergedLines: [], mergedText: "", conflicts: [], cleanRegionCount: 0, conflicted: false, variant: "myers", trailingNewline: false },
+        label: "No pending merge",
+        baseText: "",
+        resolvedChoices: new Map(),
+        applyError,
+      };
+    }
+    return {
+      merge: pending.merge,
+      label: pending.label,
+      filePath: pending.filePath,
+      baseText: pending.baseText,
+      resolvedChoices: pending.choices,
+      applyError,
+    };
+  };
+
+  const applyMergeChoice = (conflictIndex: number, choice: MergeResolutionChoice): void => {
+    const pending = pendingMerge;
+    if (!pending || disposed) {
+      return;
+    }
+    pending.choices.set(conflictIndex, choice);
+    semanticMergePanel.update(buildMergeViewState());
+    const unresolvedCount = pending.merge.conflicts.filter(
+      (conflict) => !pending.choices.has(conflict.index)
+    ).length;
+    chatViewProvider.postMilestone(
+      unresolvedCount === 0
+        ? `Merge conflict ${conflictIndex + 1} resolved (${choice}); all conflicts resolved. Use "Apply Resolution to File" to write the result.`
+        : `Merge conflict ${conflictIndex + 1} resolved (${choice}); ${unresolvedCount} remaining.`
+    );
+  };
+
+  const applyMergeResolutionInternal = async (): Promise<void> => {
+    const pending = pendingMerge;
+    if (!pending || disposed) {
+      return;
+    }
+    if (!pending.filePath) {
+      const notice =
+        "This merge canvas is preview-only (no target file); agent edits stay in isolated worktrees until explicitly applied.";
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showInformationMessage(notice);
+      return;
+    }
+    const unresolved = pending.merge.conflicts.filter(
+      (conflict) => !pending.choices.has(conflict.index)
+    );
+    if (unresolved.length > 0) {
+      const notice = `Resolve all ${unresolved.length} remaining conflict(s) before applying.`;
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return;
+    }
+    const resolvedText = resolveConflicts(pending.merge, pending.choices);
+    try {
+      const result = await applyMergeToFile({
+        targetPath: pending.filePath,
+        mergedText: resolvedText,
+        expectedBaseText: pending.baseText,
+        trustedRoots: collectExplicitTrustedRoots(),
+      });
+      chatViewProvider.postMilestone(
+        `Merge resolution applied to ${result.targetPath} (${result.bytesWritten} bytes written via exclusive-create temp + rename).`
+      );
+      pendingMerge = undefined;
+      semanticMergePanel.update(buildMergeViewState());
+    } catch (err) {
+      const detail = err instanceof MergeApplyError ? `${err.code}: ${err.message}` : String(err);
+      const notice = `Merge apply failed: ${detail}`;
+      chatViewProvider.postMilestone(notice);
+      semanticMergePanel.update(buildMergeViewState(detail));
+    }
+  };
+
+  const openSemanticMergeInternal = async (request?: unknown): Promise<ThreeWayMergeResult | undefined> => {
+    if (disposed) {
+      return undefined;
+    }
+    if (!isWorkspaceTrusted()) {
+      const notice = "Workspace is not trusted; the semantic merge canvas is disabled.";
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return undefined;
+    }
+    const req = isPlainObject(request) ? request : {};
+    const baseText = typeof req.baseText === "string" ? req.baseText : "";
+    const oursText = typeof req.oursText === "string" ? req.oursText : "";
+    const theirsText = typeof req.theirsText === "string" ? req.theirsText : "";
+    const filePath = normalizeNonEmptyString(req.filePath);
+    const label =
+      normalizeNonEmptyString(req.label) ?? filePath ?? "agent edit";
+    const merge = mergeThreeWay(baseText, oursText, theirsText);
+    pendingMerge = {
+      merge,
+      baseText,
+      oursText,
+      theirsText,
+      label,
+      filePath,
+      choices: new Map(),
+    };
+    const opened = semanticMergePanel.open(buildMergeViewState());
+    if (!opened) {
+      chatViewProvider.postMilestone(
+        "Semantic merge canvas is unavailable in this environment; the merge result is computed but unresolved."
+      );
+    } else {
+      chatViewProvider.postMilestone(
+        `Semantic merge opened for "${label}": ${merge.conflicts.length} conflict(s), ${merge.cleanRegionCount} clean region(s).`
+      );
+    }
+    return merge;
   };
 
   const ensureAgentHost = async (): Promise<HarnessAgentHostService> => {
@@ -976,6 +1215,7 @@ export async function activate(
     chatViewProvider.clearStream();
     chatViewProvider.setTurnActive(true);
     chatViewProvider.appendMessage("user", promptText);
+    beginTurnOverlay();
 
     let host: HarnessAgentHostService;
     try {
@@ -1041,6 +1281,7 @@ export async function activate(
       activeAssistantTurnBuffer = "";
       activeAssistantTurnTruncated = false;
       chatViewProvider.clearStream();
+      endTurnOverlay(replyText);
 
       if (replyText.length > 0) {
         chatViewProvider.appendMessage("assistant", replyText);
@@ -1924,6 +2165,16 @@ export async function activate(
   trackDisposable(
     context,
     vscode.commands.registerCommand(
+      "koality.openSemanticMerge",
+      async (request?: unknown): Promise<ThreeWayMergeResult | undefined> => {
+        return openSemanticMergeInternal(request);
+      }
+    )
+  );
+
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
       "koality.vaultRefresh",
       async (): Promise<VaultAuthStatusSnapshot> => {
         const snapshot = await authStatusService.getStatus(isWorkspaceTrusted());
@@ -2197,6 +2448,8 @@ export async function activate(
       return worktreeDiscovery;
     },
     worktreeDocumentService,
+    streamingDiff,
+    semanticMergePanel,
     get agentHost(): HarnessAgentHostService | undefined {
       return agentHost;
     },
