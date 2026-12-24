@@ -273,7 +273,7 @@ test("activate registers all 3 views, 5 commands, and 3 status bar items and dea
     assert.equal(mock.registeredCommands.has(cmd), true, `Expected command ${cmd}`);
   }
 
-  assert.equal(mock.statusBarItems.length, 3);
+  assert.equal(mock.statusBarItems.length, 4);
   assert.equal(mock.statusBarItems.every((item) => item.visible && !item.disposed), true);
   assert.ok(context.subscriptions.length >= 11);
 

@@ -128,6 +128,15 @@
           "scope": "application",
           "restricted": true,
           "description": "Execution permission policy for agent tool invocations."
+        },
+        "koality.startupMode": {
+          "type": "string",
+          "enum": [
+            "agent",
+            "editor"
+          ],
+          "default": "agent",
+          "description": "Workbench surface emphasized on activation: \"agent\" reveals the Koality Harness view and focuses Agent Chat, \"editor\" keeps the default editor layout."
         }
       }
     }

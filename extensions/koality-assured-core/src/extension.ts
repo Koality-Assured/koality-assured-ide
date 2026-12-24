@@ -15,6 +15,7 @@ import { SpokeManagerService } from "./spokes/spokeManagerService.ts";
 import type { SpokeSyncResult, WorktreeDiscoveryResult } from "./spokes/spokeTypes.ts";
 import { WorktreeDiscoveryService } from "./spokes/worktreeDiscoveryService.ts";
 import { HarnessStatusBarController } from "./statusBar.ts";
+import type { AgentStartupMode } from "./statusBar.ts";
 import { CompactionService } from "./sync/compactionService.ts";
 import {
   resolveStateDbPath,
@@ -47,6 +48,9 @@ const DEFAULT_ACP_ARGS: readonly string[] = ["acp"];
 const DEFAULT_CANCEL_GRACE_TIMEOUT_MS = 2_000;
 const MAX_CONCURRENT_INTERACTIVE_PROMPTS = 4;
 const VALID_PERMISSION_MODES = new Set(["ask", "auto-edit", "yolo"]);
+const VALID_STARTUP_MODES = new Set(["agent", "editor"]);
+const WORKBENCH_HARNESS_VIEW_COMMAND = "workbench.view.extension.koality-harness";
+const CHAT_VIEW_FOCUS_COMMAND = "koality.chatView.focus";
 const TURN_STREAM_TRUNCATION_NOTICE = "\n...[stream output truncated]";
 
 let activeInteractivePermissionPrompts = 0;
@@ -150,6 +154,36 @@ export function readTrustedApplicationConfigString(
     normalizeNonEmptyString(inspected.globalValue) ??
     normalizeNonEmptyString(inspected.defaultValue)
   );
+}
+
+/**
+ * Boots the workbench into agent mode by revealing the Koality Harness view
+ * container and focusing the Agent Chat webview. Behavior is opt-out via the
+ * "editor" startup mode and degrades gracefully (never throws) when the
+ * workbench commands are unavailable, such as in headless or test runtimes.
+ */
+export async function executeAgentStartupFocus(
+  vscode: VscodeApi,
+  startupMode: string
+): Promise<boolean> {
+  if (startupMode !== "agent") {
+    return false;
+  }
+  if (vscode.workspace?.isTrusted !== true) {
+    return false;
+  }
+  const commands = vscode.commands;
+  if (!commands || typeof commands.executeCommand !== "function") {
+    return false;
+  }
+  try {
+    await commands.executeCommand(WORKBENCH_HARNESS_VIEW_COMMAND);
+    await commands.executeCommand(CHAT_VIEW_FOCUS_COMMAND);
+    return true;
+  } catch {
+    // Workbench commands can be unavailable or rejected; agent-first boot is best-effort.
+    return false;
+  }
 }
 
 export interface ResolvePermissionDecisionOptions {
@@ -274,6 +308,7 @@ export async function activate(
     readonly acpBinary: string;
     readonly defaultModel: string | undefined;
     readonly permissionMode: string;
+    readonly startupMode: AgentStartupMode;
   } => {
     const trusted = isWorkspaceTrusted();
     const koalityConfig = vscode.workspace?.getConfiguration("koality");
@@ -293,6 +328,12 @@ export async function activate(
     );
     const rawPermissionMode =
       readTrustedApplicationConfigString(koalityConfig, "permissionMode", trusted) ?? "ask";
+
+    const rawStartupMode =
+      readTrustedApplicationConfigString(koalityConfig, "startupMode", trusted) ?? "agent";
+    const startupMode: AgentStartupMode = VALID_STARTUP_MODES.has(rawStartupMode)
+      ? (rawStartupMode as AgentStartupMode)
+      : "agent";
 
     let permissionMode = "ask";
     if (trusted) {
@@ -315,6 +356,7 @@ export async function activate(
       acpBinary,
       defaultModel,
       permissionMode,
+      startupMode,
     };
   };
 
@@ -326,6 +368,7 @@ export async function activate(
 
   const statusBar = trackDisposable(context, new HarnessStatusBarController(vscode));
   statusBar.updateContextUsage(0, contextLimitTokens);
+  statusBar.updateAgentMode(initialConfig.startupMode);
 
   const spokeHubViewProvider = trackDisposable(context, new SpokeHubViewProvider(vscode));
   const worktreeViewProvider = trackDisposable(context, new WorktreeViewProvider(vscode));
@@ -970,6 +1013,7 @@ export async function activate(
     const next = readRuntimeConfig();
     currentDefaultModel = next.defaultModel;
     currentPermissionMode = next.permissionMode;
+    statusBar.updateAgentMode(next.startupMode);
 
     const binaryChanged = next.acpBinary !== currentAcpBinary;
     const nextResolvedStateDbPath = resolveStateDbPath(next.stateDbPath);
@@ -1115,6 +1159,9 @@ export async function activate(
       context,
       vscode.workspace.onDidGrantWorkspaceTrust(() => {
         handleRuntimeConfigChange();
+        void executeAgentStartupFocus(vscode, readRuntimeConfig().startupMode).catch(
+          () => undefined
+        );
         if (enableSpokeDiscovery) {
           void refreshWorktreesInternal().catch(() => undefined);
           void refreshSpokesInternal().catch(() => undefined);
@@ -1643,6 +1690,9 @@ export async function activate(
     void refreshWorktreesInternal().catch(() => undefined);
     void refreshSpokesInternal().catch(() => undefined);
   }
+
+  // Agent-first boot: reveal the Koality Harness view container and focus Agent Chat.
+  await executeAgentStartupFocus(vscode, initialConfig.startupMode);
 
   return {
     statusBar,

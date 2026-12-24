@@ -64,6 +64,7 @@ koality-assured-ide/
 │   └── disable-telemetry.patch           # Neutralizes ITelemetryService with NullTelemetryService
 ├── tests/
 │   ├── fixtures/mock-acp-agent.mjs       # Local mock ACP v1 NDJSON agent for integration tests
+│   ├── agent-startup.test.mjs            # Agent-first boot, startup mode & agent indicator tests
 │   ├── acp-host.test.mjs                 # ACP host handshake, streaming, permissions & tree kill
 │   ├── core-extension.test.mjs           # Extension manifest, views, status bar & overlay tests
 │   ├── prepare-source.test.mjs           # Patch pipeline & config assertions

@@ -5,6 +5,8 @@ import {
   type VscodeApi,
 } from "./vscodeApi.ts";
 
+export type AgentStartupMode = "agent" | "editor";
+
 export interface ContextUsageSummary {
   readonly usedTokens: number;
   readonly limitTokens: number;
@@ -31,6 +33,7 @@ export function formatContextUsage(usedTokens: number, limitTokens: number): Con
 }
 
 export class HarnessStatusBarController implements Disposable {
+  readonly agentItem: StatusBarItem;
   readonly spokeItem: StatusBarItem;
   readonly worktreeItem: StatusBarItem;
   readonly contextItem: StatusBarItem;
@@ -42,6 +45,12 @@ export class HarnessStatusBarController implements Disposable {
     this.vscode = vscode;
     const left = vscode.StatusBarAlignment?.Left ?? StatusBarAlignment.Left;
     const right = vscode.StatusBarAlignment?.Right ?? StatusBarAlignment.Right;
+
+    this.agentItem = vscode.window.createStatusBarItem(left, 101);
+    this.agentItem.name = "Koality Agent Mode";
+    this.agentItem.command = "koality.openChat";
+    this.updateAgentMode("agent");
+    this.agentItem.show();
 
     this.spokeItem = vscode.window.createStatusBarItem(left, 100);
     this.spokeItem.name = "Koality Domain Spoke";
@@ -63,6 +72,14 @@ export class HarnessStatusBarController implements Disposable {
     this.contextItem.tooltip = "Context window usage (click to compact session)";
     this.updateContextUsage(0, 128000);
     this.contextItem.show();
+  }
+
+  updateAgentMode(mode: AgentStartupMode): void {
+    const agentMode = mode !== "editor";
+    this.agentItem.text = agentMode ? "$(hubot) Agent" : "$(layout) Editor";
+    this.agentItem.tooltip = agentMode
+      ? "Koality agent mode active - Agent Chat is ready for prompts (click to focus)"
+      : "Koality editor mode - Agent Chat auto-focus is disabled (click to open Agent Chat)";
   }
 
   updateSpoke(spokeName: string): void {
@@ -105,6 +122,7 @@ export class HarnessStatusBarController implements Disposable {
       return;
     }
     this.disposed = true;
+    this.agentItem.dispose();
     this.spokeItem.dispose();
     this.worktreeItem.dispose();
     this.contextItem.dispose();
