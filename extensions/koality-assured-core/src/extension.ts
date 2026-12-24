@@ -473,7 +473,9 @@ export async function activate(
         currentVaultInjectionMode === "in-memory" || currentVaultInjectionMode === "cli-exec";
       chatViewProvider.postMilestone(
         injected
-          ? `Sign-in for ${event.provider} completed and ${event.verification === "verified" ? "verified against the harness CLI vault" : "not verifiable against the harness CLI vault"}; agent child processes receive the credential in memory.`
+          ? event.verification === "verified"
+            ? `Sign-in for ${event.provider} completed and verified against the harness CLI vault; agent child processes receive the credential in memory.`
+            : `Sign-in for ${event.provider} completed but could not be verified against the harness CLI vault (the CLI fingerprint cannot prove equality for long tokens); the IDE-injected value may differ from CLI-stored credentials and agent child processes receive the IDE-captured credential in memory.`
           : `Sign-in for ${event.provider} completed; the credential is held by the harness CLI vault.`
       );
     },

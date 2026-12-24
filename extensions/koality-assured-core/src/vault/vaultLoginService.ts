@@ -161,6 +161,14 @@ export interface VaultLoginResult {
 
 export type VaultCredentialVerification = "verified" | "mismatch" | "inconclusive";
 
+/**
+ * `verified` is reserved for the degenerate case where the CLI-reported mask
+ * equals the full value (so the mask provably determines it). In practice the
+ * CLI mask always truncates or full-masks, so equal fingerprints for real
+ * tokens are `inconclusive` (warn-and-inject) and differing fingerprints are
+ * `mismatch` (skip injection).
+ */
+
 export interface VaultLoginServiceOptions {
   readonly openExternal: (url: string) => Promise<void> | void;
   readonly completionDelegate?: OAuthCompletionDelegate;
@@ -248,12 +256,29 @@ export class VaultLoginService {
   }
 
   /**
-   * Compares the captured credential against the `token_masked` fingerprint
-   * the harness CLI vault reports for the provider. Verified means the CLI
-   * holds the same value the IDE captured; mismatch means the CLI stored
-   * something else (for example gemini auto-discovery winning over the stdin
-   * path); inconclusive means the status surface could not answer.
+   * Classifies the captured credential against the `token_masked` fingerprint
+   * the harness CLI vault reports for the provider.
+   *
+   * Semantics (honest, collision-aware):
+   * - a differing fingerprint is a definitive `mismatch` (the CLI stores a
+   *   different value) → the caller skips injection;
+   * - an EQUAL fingerprint is NOT proof of equal values: the CLI mask reveals
+   *   only the first-6/last-4 characters for tokens longer than 13 chars
+   *   (internal/auth/pkce.go:29-44), so distinct same-ends values collide.
+   *   The mask proves the full value only when the masked string IS the full
+   *   value; the `***` full-mask case reveals nothing at all. Both are
+   *   therefore `inconclusive` → warn-and-inject, never `verified`.
    */
+  private classifyFingerprint(
+    tokenMasked: string,
+    accessToken: string,
+  ): VaultCredentialVerification {
+    if (tokenMasked !== maskToken(accessToken)) {
+      return "mismatch";
+    }
+    return tokenMasked === accessToken ? "verified" : "inconclusive";
+  }
+
   private async reconcileStoredCredential(
     provider: string,
     accessToken: string,
@@ -274,7 +299,7 @@ export class VaultLoginService {
     if (!entry?.tokenMasked) {
       return "inconclusive";
     }
-    return entry.tokenMasked === maskToken(accessToken) ? "verified" : "mismatch";
+    return this.classifyFingerprint(entry.tokenMasked, accessToken);
   }
 
   async login(providerRaw: string): Promise<VaultLoginResult> {
@@ -350,7 +375,7 @@ export class VaultLoginService {
         }
         if (verification === "inconclusive") {
           this.onEvent?.(
-            `The injected credential for ${provider} could not be verified against the harness CLI vault; the IDE-injected value may differ from CLI-stored credentials.`
+            `The injected credential for ${provider} could not be verified against the harness CLI vault (the CLI fingerprint cannot prove equality for long tokens); the IDE-injected value may differ from CLI-stored credentials.`
           );
         }
         this.onLoginSuccess?.({ provider, accessToken: captured, verification });

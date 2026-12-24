@@ -708,12 +708,15 @@ function createTrustedAgentFirstMockVscode(options = {}) {
   return { api, registeredCommands, registeredTreeProviders, openedUrls, warnings };
 }
 
-test("login feeds the default in-memory injection and the ACP host child receives the credential", async () => {
+test("login feeds the default in-memory injection and the ACP host child receives the credential", async (t) => {
   const loopbackPort = 8197;
   const { api, registeredCommands } = createTrustedAgentFirstMockVscode({ loopbackPort });
   const context = { subscriptions: [] };
   const stateDir = mkdtempSync(path.join(tmpdir(), "koality-vault-e2e-"));
   const stateFile = path.join(stateDir, "mock-vault-state.json");
+  // Exception-safe: the stub state file contains the submitted value, so it is
+  // removed after the test no matter how the assertions end.
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
 
   const ext = await activate(context, api, {
     enableSessionSync: false,
@@ -747,7 +750,10 @@ test("login feeds the default in-memory injection and the ACP host child receive
   assert.deepEqual(ext.vaultProxy.getInjectedEntries(), {
     ANTHROPIC_API_KEY: expectedToken,
   });
-  assert.match(ext.chatViewProvider.getLatestMilestone(), /verified against the harness CLI vault/);
+  assert.match(
+    ext.chatViewProvider.getLatestMilestone(),
+    /cannot prove equality for long tokens/
+  );
 
   // The IDE's own status surface confirms the CLI vault fingerprint matches
   // the injected value.
@@ -811,10 +817,9 @@ test("login feeds the default in-memory injection and the ACP host child receive
 
   await deactivate();
   assert.equal(ext.vaultProxy.hasCredentials(), false, "deactivate clears in-memory secrets");
-  rmSync(stateDir, { recursive: true, force: true });
 });
 
-test("gemini auto-discovery wins: the IDE refuses to inject a divergent value", async () => {
+test("gemini auto-discovery wins: the IDE refuses to inject a divergent value", async (t) => {
   const loopbackPort = 8203;
   const { api, registeredCommands } = createTrustedAgentFirstMockVscode({
     loopbackPort,
@@ -823,6 +828,8 @@ test("gemini auto-discovery wins: the IDE refuses to inject a divergent value", 
   const context = { subscriptions: [] };
   const stateDir = mkdtempSync(path.join(tmpdir(), "koality-vault-gemini-"));
   const stateFile = path.join(stateDir, "mock-vault-state.json");
+  // Exception-safe cleanup for the stub state file holding the CLI-stored value.
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
 
   const ext = await activate(context, api, {
     enableSessionSync: false,
@@ -852,7 +859,6 @@ test("gemini auto-discovery wins: the IDE refuses to inject a divergent value", 
   );
 
   await deactivate();
-  rmSync(stateDir, { recursive: true, force: true });
 });
 
 test("VaultLoginService completes a login end-to-end without leaking the code", async () => {
@@ -975,9 +981,13 @@ test("injectedCredentialFor matches the CLI branch actually invoked", () => {
   assert.equal(injectedCredentialFor("gemini", "stdin-code-1"), "stdin-code-1");
 });
 
-test("login verifies the injected credential against the CLI vault fingerprint", async () => {
+test("an equal long-token fingerprint is inconclusive: same-ends values collide", async () => {
   const events = [];
   let successEvent;
+  // The CLI mask (internal/auth/pkce.go:29-44) reveals only first-6/last-4
+  // for tokens over 13 chars; these two distinct values collide on "un...23".
+  assert.equal(maskToken("unit-code-123"), maskToken("unit-code-923"));
+  assert.notEqual("unit-code-123", "unit-code-923");
   const service = new VaultLoginService({
     openExternal: openExternalFiringCallback(8199),
     port: 8199,
@@ -996,8 +1006,87 @@ test("login verifies the injected credential against the CLI vault fingerprint",
           status: "VALID",
           profile: "developer-api-key",
           expires: "Never (API Key)",
-          // The CLI vault fingerprint for the captured value.
-          tokenMasked: maskToken("unit-code-123"),
+          // Fingerprint of the CLI-held value, which differs from the
+          // captured value but collides on the mask.
+          tokenMasked: maskToken("unit-code-923"),
+          tokenType: "ApiKey",
+        },
+      ],
+      collectedAt: new Date().toISOString(),
+    }),
+    completionDelegate: async () => ({ completed: true, via: "cli" }),
+  });
+
+  const result = await service.login("anthropic");
+  assert.equal(result.ok, true);
+  assert.equal(result.injected, true, "an equal mask is warn-and-inject, never verified");
+  assert.equal(successEvent?.verification, "inconclusive");
+  assert.equal(successEvent?.accessToken, "unit-code-123");
+  assert.ok(events.some((message) => message.includes("cannot prove equality for long tokens")));
+});
+
+test("the *** full-mask reveals nothing: an equal short fingerprint is inconclusive", async () => {
+  const events = [];
+  let successEvent;
+  const service = new VaultLoginService({
+    openExternal: openExternalFiringCallback(8206, "abc12"),
+    port: 8206,
+    timeoutMs: 10_000,
+    onEvent: (message) => events.push(message),
+    onLoginSuccess: (event) => {
+      successEvent = event;
+    },
+    statusProvider: async () => ({
+      available: true,
+      reason: "ok",
+      providers: [
+        {
+          provider: "anthropic",
+          authenticated: true,
+          status: "VALID",
+          profile: "developer-api-key",
+          expires: "Never (API Key)",
+          // The CLI reveals nothing for short values: maskToken("abc12") === "***".
+          tokenMasked: "***",
+          tokenType: "ApiKey",
+        },
+      ],
+      collectedAt: new Date().toISOString(),
+    }),
+    completionDelegate: async () => ({ completed: true, via: "cli" }),
+  });
+
+  const result = await service.login("anthropic");
+  assert.equal(result.ok, true);
+  assert.equal(result.injected, true);
+  assert.equal(successEvent?.verification, "inconclusive");
+  assert.ok(events.some((message) => message.includes("may differ")));
+});
+
+test("only a mask equal to the full value proves verification", async () => {
+  const events = [];
+  let successEvent;
+  const service = new VaultLoginService({
+    // Degenerate but demonstrative: the masked string IS the full value, so
+    // the fingerprint provably determines it.
+    openExternal: openExternalFiringCallback(8204, "***"),
+    port: 8204,
+    timeoutMs: 10_000,
+    onEvent: (message) => events.push(message),
+    onLoginSuccess: (event) => {
+      successEvent = event;
+    },
+    statusProvider: async () => ({
+      available: true,
+      reason: "ok",
+      providers: [
+        {
+          provider: "anthropic",
+          authenticated: true,
+          status: "VALID",
+          profile: "developer-api-key",
+          expires: "Never (API Key)",
+          tokenMasked: "***",
           tokenType: "ApiKey",
         },
       ],
@@ -1010,7 +1099,6 @@ test("login verifies the injected credential against the CLI vault fingerprint",
   assert.equal(result.ok, true);
   assert.equal(result.injected, true);
   assert.equal(successEvent?.verification, "verified");
-  assert.equal(successEvent?.accessToken, "unit-code-123");
   assert.equal(
     events.some((message) => message.includes("may differ") || message.includes("will not inject")),
     false
@@ -1103,6 +1191,22 @@ test("login error details scrub the submitted code and credential-shaped values"
   assert.ok(result.detail.includes("[redacted]"));
 });
 
+test("explicitly supplied short codes are redacted regardless of length", async () => {
+  const service = new VaultLoginService({
+    openExternal: openExternalFiringCallback(8207, "ab12c"),
+    port: 8207,
+    timeoutMs: 10_000,
+    completionDelegate: async () => {
+      throw new Error("vault CLI rejected ab12c");
+    },
+  });
+
+  const result = await service.login("anthropic");
+  assert.equal(result.ok, false);
+  assert.equal(result.detail.includes("ab12c"), false);
+  assert.ok(result.detail.includes("[redacted]"));
+});
+
 test("redactCredentialShapes scrubs supplied values and raw token shapes generically", () => {
   assert.equal(
     redactCredentialShapes("failed with sk-ant-RAWTOKENVALUE12345 and ya29.RAWGOOGLETOKEN99", ["unit-code-123"]),
@@ -1112,9 +1216,29 @@ test("redactCredentialShapes scrubs supplied values and raw token shapes generic
     redactCredentialShapes("callback code unit-code-123 rejected", ["unit-code-123"]),
     `callback code ${"[redacted]"} rejected`
   );
-  // Masked display values survive (below the 8-char leak floor).
+  // Explicitly supplied values are scrubbed at any length.
+  assert.equal(
+    redactCredentialShapes("callback code ab12c rejected", ["ab12c"]),
+    `callback code ${"[redacted]"} rejected`
+  );
+  // Valid CLI masked display shapes survive the raw-shape scrub.
   assert.equal(redactCredentialShapes("token sk-ant-...XYZ9 ok"), "token sk-ant-...XYZ9 ok");
+  assert.equal(
+    redactCredentialShapes("status ya29.a...wxyz ok"),
+    "status ya29.a...wxyz ok"
+  );
+  // Raw token leaks of the same shape family do not survive.
+  assert.equal(
+    redactCredentialShapes(`leak ya29.${"R".repeat(40)}`),
+    `leak ${"[redacted]"}`
+  );
   assert.equal(redactCredentialShapes("", []), "");
+});
+
+test("VaultProxyService redacts short known secrets as well", () => {
+  const proxy = new VaultProxyService();
+  proxy.setInMemoryCredentials({ ANTHROPIC_API_KEY: "ab12c" });
+  assert.equal(proxy.redact("child got ab12c back"), `child got ${"[redacted]"} back`);
 });
 
 // ---------------------------------------------------------------------------
