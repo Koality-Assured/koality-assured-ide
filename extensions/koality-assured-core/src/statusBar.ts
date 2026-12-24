@@ -4,6 +4,8 @@ import {
   type StatusBarItem,
   type VscodeApi,
 } from "./vscodeApi.ts";
+import type { MeteringSnapshot } from "./telemetry/modelCatalog.ts";
+import type { FrontierDeferralState } from "./telemetry/frontierDeferral.ts";
 
 export type AgentStartupMode = "agent" | "editor";
 
@@ -37,6 +39,8 @@ export class HarnessStatusBarController implements Disposable {
   readonly spokeItem: StatusBarItem;
   readonly worktreeItem: StatusBarItem;
   readonly contextItem: StatusBarItem;
+  readonly cacheItem: StatusBarItem;
+  readonly deferralItem: StatusBarItem;
 
   private readonly vscode: VscodeApi;
   private disposed = false;
@@ -74,6 +78,19 @@ export class HarnessStatusBarController implements Disposable {
     this.contextItem.tooltip = "Context window usage (click to compact session)";
     this.updateContextUsage(0, 128000);
     this.contextItem.show();
+
+    this.cacheItem = vscode.window.createStatusBarItem(right, 99);
+    this.cacheItem.name = "Koality Prompt Cache";
+    this.cacheItem.text = "$(flame) cache n/a";
+    this.cacheItem.tooltip =
+      "Prompt cache hit ratio and estimated dollar savings.\n" +
+      "Cached token counts are not reported by the current harness CLI; the ratio appears when usage includes them.";
+    this.cacheItem.show();
+
+    this.deferralItem = vscode.window.createStatusBarItem(right, 98);
+    this.deferralItem.name = "Koality Frontier Deferral";
+    this.deferralItem.text = "$(zap) Frontier fallback";
+    this.updateDeferral({ active: false });
   }
 
   updateAgentMode(mode: AgentStartupMode): void {
@@ -116,10 +133,18 @@ export class HarnessStatusBarController implements Disposable {
       : "Active Koality worktree and branch (click to refresh)";
   }
 
-  updateContextUsage(usedTokens: number, limitTokens: number): ContextUsageSummary {
+  updateContextUsage(usedTokens: number, limitTokens: number, metering?: MeteringSnapshot): ContextUsageSummary {
     const summary = formatContextUsage(usedTokens, limitTokens);
-    this.contextItem.text = `$(dashboard) ${summary.text}`;
-    this.contextItem.tooltip = `Context window: ${summary.text} (click to compact session)`;
+    let text = `$(dashboard) ${summary.text}`;
+    let tooltip = `Context window: ${summary.text} (click to compact session)`;
+    if (metering) {
+      const ceiling = `ceiling ${metering.ceilingTokens}${metering.ceilingKnown ? "" : " (default)"}`;
+      text = `${text} · ${ceiling} · ${metering.costText}`;
+      tooltip = `Context window: ${summary.text}\n${metering.tooltip}\n(click to compact session)`;
+      this.renderCacheItem(metering);
+    }
+    this.contextItem.text = text;
+    this.contextItem.tooltip = tooltip;
 
     if (summary.severity === "error") {
       this.contextItem.color = new this.vscode.ThemeColor("statusBarItem.errorForeground");
@@ -135,6 +160,30 @@ export class HarnessStatusBarController implements Disposable {
     return summary;
   }
 
+  private renderCacheItem(metering: MeteringSnapshot): void {
+    const hit =
+      metering.cacheHitText === "n/a" || metering.savingsText === "n/a"
+        ? "cache n/a"
+        : `cache ${metering.cacheHitText} · saved ${metering.savingsText}`;
+    this.cacheItem.text = `$(flame) ${hit}`;
+    this.cacheItem.tooltip = metering.tooltip;
+  }
+
+  /**
+   * Frontier deferral badge: a display of the harness CLI's circuit breaker.
+   * Active shows the fallback badge with the transparent notice; recovery
+   * clears it.
+   */
+  updateDeferral(state: FrontierDeferralState): void {
+    if (state.active) {
+      this.deferralItem.tooltip = state.notice ?? "Frontier provider failure; harness deferral fallback active.";
+      this.deferralItem.show();
+    } else {
+      this.deferralItem.tooltip = undefined;
+      this.deferralItem.hide();
+    }
+  }
+
   markCompacted(compactedUpToOrder: number, digestPrefix: string): void {
     this.contextItem.tooltip = `Context compacted up to order ${compactedUpToOrder} (digest ${digestPrefix}; click to compact session)`;
   }
@@ -148,5 +197,7 @@ export class HarnessStatusBarController implements Disposable {
     this.spokeItem.dispose();
     this.worktreeItem.dispose();
     this.contextItem.dispose();
+    this.cacheItem.dispose();
+    this.deferralItem.dispose();
   }
 }

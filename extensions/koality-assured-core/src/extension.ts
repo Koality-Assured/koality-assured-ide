@@ -78,6 +78,23 @@ import { SpokeHubViewProvider, type SpokeEntry } from "./views/spokeHubViewProvi
 import { VaultViewProvider } from "./views/vaultViewProvider.ts";
 import { WorktreeViewProvider } from "./views/worktreeViewProvider.ts";
 import {
+  computeMeteringSnapshot,
+  describeReasoningControls,
+  normalizeReasoningControls,
+  parseReasoningSlashValue,
+  type MeteringSnapshot,
+  type ReasoningControls,
+  type ReasoningParseResult,
+} from "./telemetry/modelCatalog.ts";
+import {
+  DEFAULT_LOCAL_PROBE_TARGETS,
+  formatLocalHud,
+  parseHardwareProfile,
+  probeLocalEndpoint,
+  type LocalProbeTarget,
+} from "./telemetry/localRuntimeHud.ts";
+import { classifyFrontierDeferral, isDeferralRecoveryStopReason } from "./telemetry/frontierDeferral.ts";
+import {
   resolveVscodeApi,
   type Disposable,
   type ExtensionContext,
@@ -121,6 +138,11 @@ export interface ActivateOptions {
   readonly cancelGraceTimeoutMs?: number;
   readonly maxAssistantTurnChars?: number;
   readonly vaultLoopbackPort?: number;
+  /** Test/diagnostic seam for the Local LLM HUD probes (loopback only). */
+  readonly localProbeFetch?: (url: string, init?: { signal?: AbortSignal }) => Promise<Response>;
+  /** Test/diagnostic seam returning the `harness local onboarding --json` payload. */
+  readonly localHardwareProfileLoader?: () => Promise<unknown>;
+  readonly localProbeTargets?: readonly LocalProbeTarget[];
 }
 
 export interface ActivatedExtension {
@@ -144,6 +166,8 @@ export interface ActivatedExtension {
   getActiveSessionId(): string | null;
   setActiveSessionId(sessionId: string | null): void;
   getCompactionCheckpoint(sessionId: string): CompactionCheckpoint | undefined;
+  getReasoningControls(): ReasoningControls;
+  probeLocalRuntime(): Promise<string>;
 }
 
 const activeDisposables: Disposable[] = [];
@@ -437,6 +461,49 @@ export async function activate(
   statusBar.updateContextUsage(0, contextLimitTokens);
   statusBar.updateAgentMode(initialConfig.startupMode);
 
+  // --- Reasoning telemetry state (Slice 10) --------------------------------
+  // Persisted per session via the typed workspaceState boundary when the host
+  // provides one; the CLI's ACP adapter has no native knob (verified gap), so
+  // these controls are IDE configuration forwarded on session/new requests.
+  const REASONING_WORKSPACE_STATE_KEY = "koality.reasoningControls";
+  const loadReasoningControls = (): ReasoningControls => {
+    const stored: unknown = context.workspaceState?.get(REASONING_WORKSPACE_STATE_KEY);
+    if (!isPlainObject(stored)) {
+      return { thinkingBudget: 0, effort: "" };
+    }
+    return normalizeReasoningControls({
+      thinkingBudget: typeof stored.thinkingBudget === "number" ? stored.thinkingBudget : 0,
+      effort: typeof stored.effort === "string" ? stored.effort : "",
+    });
+  };
+  let reasoningControls: ReasoningControls = loadReasoningControls();
+  const persistReasoningControls = (): void => {
+    const updated = context.workspaceState?.update(REASONING_WORKSPACE_STATE_KEY, {
+      thinkingBudget: reasoningControls.thinkingBudget,
+      effort: reasoningControls.effort,
+    });
+    if (updated && typeof (updated as Promise<void>).catch === "function") {
+      (updated as Promise<void>).catch(() => undefined);
+    }
+  };
+  const buildReasoningSessionMetadata = (): { reasoning: { thinkingBudget: number; effort: string } } | undefined => {
+    if (reasoningControls.thinkingBudget <= 0) {
+      return undefined;
+    }
+    return {
+      reasoning: {
+        thinkingBudget: reasoningControls.thinkingBudget,
+        effort: reasoningControls.effort,
+      },
+    };
+  };
+  const applyReasoningControls = (next: ReasoningControls, verb: "thinking" | "effort"): void => {
+    reasoningControls = next;
+    persistReasoningControls();
+    chatViewProvider.setReasoningState(reasoningControls);
+    chatViewProvider.postMilestone(`${verb} set to ${describeReasoningControls(reasoningControls)}`);
+  };
+
   const spokeHubViewProvider = trackDisposable(context, new SpokeHubViewProvider(vscode));
   const worktreeViewProvider = trackDisposable(
     context,
@@ -645,6 +712,45 @@ export async function activate(
         onNewSessionRequested: async () => {
           await vscode.commands.executeCommand("koality.newSession");
         },
+        onReasoningControlsChanged: async (source, value) => {
+          if (disposed) {
+            return;
+          }
+          const next =
+            source === "effort"
+              ? normalizeReasoningControls({ effort: String(value) })
+              : normalizeReasoningControls({ thinkingBudget: Number(value) });
+          applyReasoningControls(next, source === "effort" ? "effort" : "thinking");
+        },
+        onReasoningCommand: async (text) => {
+          if (disposed) {
+            return;
+          }
+          const trimmed = text.trim();
+          const spaceIndex = trimmed.indexOf(" ");
+          const kind = spaceIndex === -1 ? trimmed : trimmed.slice(0, spaceIndex);
+          const value = spaceIndex === -1 ? "" : trimmed.slice(spaceIndex + 1);
+          if (kind !== "/thinking" && kind !== "/effort") {
+            return;
+          }
+          const parsed: ReasoningParseResult = parseReasoningSlashValue(
+            kind === "/thinking" ? "thinking" : "effort",
+            value
+          );
+          if (!parsed.ok) {
+            chatViewProvider.postMilestone(parsed.usage);
+            return;
+          }
+          if (parsed.action === "show") {
+            const label = kind === "/thinking" ? "thinking" : "effort";
+            chatViewProvider.postMilestone(`${label}: ${describeReasoningControls(reasoningControls)}`);
+            return;
+          }
+          applyReasoningControls(parsed.state, kind === "/thinking" ? "thinking" : "effort");
+        },
+        onLocalHudRequested: async () => {
+          await vscode.commands.executeCommand("koality.probeLocalRuntime");
+        },
       },
       { maxStreamChars: maxAssistantTurnChars }
     )
@@ -678,6 +784,8 @@ export async function activate(
       },
     })
   );
+
+  chatViewProvider.setReasoningState(reasoningControls);
 
   // Speculative overlay wiring: each agent turn streams its edit text into a
   // bounded overlay keyed by the turn token; the throttled background diff
@@ -739,6 +847,17 @@ export async function activate(
     const messages = sessionSync.getMessages(session.id);
     const usage = sessionSync.getTokenUsage(session.id);
     const checkpoint = compactionCheckpoints.get(session.id);
+    const metering: MeteringSnapshot = computeMeteringSnapshot({
+      provider: session.provider,
+      model: session.model,
+      inputTokens: usage.totalInputTokens,
+      outputTokens: usage.totalOutputTokens,
+      // The harness CLI reports no cached-token counts over ACP or in
+      // state.db (verified); the cache indicator renders "n/a" until a
+      // runtime emits them.
+      cachedTokens: null,
+      fallbackCeilingTokens: contextLimitTokens,
+    });
 
     if (checkpoint) {
       const retained = messages.filter(
@@ -751,7 +870,7 @@ export async function activate(
           content: msg.content,
         })),
       ]);
-      statusBar.updateContextUsage(usage.totalTokens, contextLimitTokens);
+      statusBar.updateContextUsage(usage.totalTokens, contextLimitTokens, metering);
       statusBar.markCompacted(
         checkpoint.compactedUpToOrder,
         checkpoint.digestSha256.slice(0, 12)
@@ -765,7 +884,7 @@ export async function activate(
         content: msg.content,
       }))
     );
-    statusBar.updateContextUsage(usage.totalTokens, contextLimitTokens);
+    statusBar.updateContextUsage(usage.totalTokens, contextLimitTokens, metering);
   };
 
   const handleSessionUpdate = (params: AcpSessionUpdateNotificationParams): void => {
@@ -1264,13 +1383,19 @@ export async function activate(
 
     try {
       if (!acpSessionId) {
-        const created = await host.newSession(
-          resolvedAcpCwd,
-          [],
-          currentDefaultModel ? { model: currentDefaultModel } : undefined
-        );
+        const created = await host.newSession(resolvedAcpCwd, [], {
+          ...(currentDefaultModel ? { model: currentDefaultModel } : {}),
+          ...buildReasoningSessionMetadata(),
+        });
         acpSessionId = created.sessionId;
         sessionSync.setActiveSessionId(acpSessionId);
+        if (reasoningControls.thinkingBudget > 0) {
+          chatViewProvider.postMilestone(
+            `Reasoning config forwarded with session/new metadata: thinking ${describeReasoningControls(
+              reasoningControls
+            )}. Note: the current harness CLI ACP adapter (internal/chat/acp.go) does not yet consume these fields; the values apply to future sessions.`
+          );
+        }
       }
 
       if (turn.cancelled || disposed) {
@@ -1297,7 +1422,9 @@ export async function activate(
       }
       if (result.stopReason === "cancelled" || turn.cancelled) {
         chatViewProvider.postMilestone("Turn cancelled.");
-      } else if (result.stopReason === "end_turn") {
+      } else if (isDeferralRecoveryStopReason(result.stopReason)) {
+        // A successful turn is the recovery signal for the deferral badge.
+        statusBar.updateDeferral({ active: false });
         chatViewProvider.postMilestone("Turn complete.");
       } else {
         chatViewProvider.postMilestone(`Turn ended (${result.stopReason}).`);
@@ -1312,9 +1439,19 @@ export async function activate(
         }
       } else {
         const detail = err instanceof Error ? err.message : String(err);
-        const notice = `Koality Harness prompt failed: ${detail}`;
-        chatViewProvider.postMilestone(notice);
-        chatViewProvider.appendMessage("system", notice);
+        const deferralState = classifyFrontierDeferral(detail);
+        if (deferralState.active && !disposed) {
+          // Display of the CLI's circuit breaker: provider failures (incl.
+          // HTTP 429 quota exhaustion) arrive as generic -32000 errors.
+          statusBar.updateDeferral(deferralState);
+          const notice = deferralState.notice ?? "Frontier provider failure; fallback active.";
+          chatViewProvider.postMilestone(notice);
+          chatViewProvider.appendMessage("system", notice);
+        } else {
+          const notice = `Koality Harness prompt failed: ${detail}`;
+          chatViewProvider.postMilestone(notice);
+          chatViewProvider.appendMessage("system", notice);
+        }
       }
     } finally {
       clearTurnState(turn);
@@ -2343,8 +2480,7 @@ export async function activate(
   trackDisposable(
     context,
     vscode.commands.registerCommand(
-      "koality.newSession",
-      async (): Promise<string | null | undefined> => {
+      "koality.newSession",      async (): Promise<string | null | undefined> => {
         if (activeTurn || pendingPromptCount > 0) {
           chatViewProvider.postMilestone(
             "Cannot start a new session while an agent turn is active."
@@ -2366,13 +2502,19 @@ export async function activate(
             await closeAcpSessionIfSupported(agentHost, previousAcpSessionId);
           }
           try {
-            const created = await agentHost.newSession(
-              resolvedAcpCwd,
-              [],
-              currentDefaultModel ? { model: currentDefaultModel } : undefined
-            );
+            const created = await agentHost.newSession(resolvedAcpCwd, [], {
+              ...(currentDefaultModel ? { model: currentDefaultModel } : {}),
+              ...buildReasoningSessionMetadata(),
+            });
             acpSessionId = created.sessionId;
             sessionSync.setActiveSessionId(acpSessionId);
+            if (reasoningControls.thinkingBudget > 0) {
+              chatViewProvider.postMilestone(
+                `Reasoning config forwarded with session/new metadata: thinking ${describeReasoningControls(
+                  reasoningControls
+                )}. Note: the current harness CLI ACP adapter (internal/chat/acp.go) does not yet consume these fields.`
+              );
+            }
             chatViewProvider.postMilestone(`Started new ACP session ${acpSessionId}.`);
             return acpSessionId;
           } catch (err) {
@@ -2433,6 +2575,52 @@ export async function activate(
     )
   );
 
+  // --- Local LLM HUD (Slice 10) --------------------------------------------
+  // Manual, explicit-user-action probe only: loopback endpoints with bounded
+  // timeouts; hardware tier via `harness local onboarding --profile-only
+  // --json` when the CLI is resolvable. Nothing here scans at startup.
+  const localHardwareProfileLoader = async (): Promise<unknown> => {
+    if (options.localHardwareProfileLoader) {
+      return options.localHardwareProfileLoader();
+    }
+    const localCliRunner = new HarnessCliRunner({
+      binaryPath: normalizeNonEmptyString(options.spokeBinaryPath) ?? currentAcpBinary,
+      argsPrefix: options.spokeCliArgsPrefix,
+      cwd: resolveWorkspaceRoot(),
+      env: vaultProxy.mergeInjectionEnv(options.spokeCliEnv),
+      timeoutMs: 8_000,
+    });
+    return localCliRunner.runJson(["local", "onboarding", "--profile-only", "--json"]);
+  };
+  const probeLocalRuntimeInternal = async (): Promise<string> => {
+    if (disposed) {
+      return "";
+    }
+    const fetchImpl =
+      options.localProbeFetch ??
+      ((url: string, init?: { signal?: AbortSignal }) => fetch(url, init));
+    const targets = options.localProbeTargets ?? DEFAULT_LOCAL_PROBE_TARGETS;
+    const [results, hardwareRaw] = await Promise.all([
+      Promise.all(targets.map((target) => probeLocalEndpoint(fetchImpl, { target }))),
+      localHardwareProfileLoader().catch(() => undefined),
+    ]);
+    const hud = formatLocalHud(results, parseHardwareProfile(hardwareRaw));
+    if (!disposed) {
+      chatViewProvider.postLocalHud(hud);
+      const onlineCount = results.filter((result) => result.status === "online").length;
+      chatViewProvider.postMilestone(
+        `Local LLM HUD refreshed: ${onlineCount}/${results.length} runtime endpoint(s) online (manual probe).`
+      );
+    }
+    return hud;
+  };
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand("koality.probeLocalRuntime", async (): Promise<string> => {
+      return probeLocalRuntimeInternal();
+    })
+  );
+
   if (enableSpokeDiscovery && isWorkspaceTrusted()) {
     void refreshWorktreesInternal().catch(() => undefined);
     void refreshSpokesInternal().catch(() => undefined);
@@ -2471,6 +2659,8 @@ export async function activate(
     ensureAgentHost,
     getActiveSessionId: () => sessionSync.getActiveSessionId(),
     getCompactionCheckpoint: (sessionId: string) => compactionCheckpoints.get(sessionId),
+    getReasoningControls: () => ({ ...reasoningControls }),
+    probeLocalRuntime: probeLocalRuntimeInternal,
     setActiveSessionId: (sessionId: string | null) => {
       if (sessionId === null) {
         const previousAcpSessionId = acpSessionId;

@@ -120,10 +120,16 @@ export interface StatusBarItem extends Disposable {
   hide(): void;
 }
 
+export interface WorkspaceState {
+  get<T>(key: string, defaultValue?: T): T;
+  update(key: string, value: unknown): Promise<void> | void;
+}
+
 export interface ExtensionContext {
   readonly subscriptions: Disposable[];
   readonly extensionUri?: unknown;
   readonly globalStorageUri?: unknown;
+  readonly workspaceState?: WorkspaceState;
 }
 
 export interface UriLike {

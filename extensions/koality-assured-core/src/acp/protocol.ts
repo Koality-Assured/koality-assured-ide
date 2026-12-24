@@ -112,6 +112,26 @@ export interface AcpSessionNewParams {
   readonly cwd: string;
   readonly mcpServers: readonly AcpMcpServerDescriptor[];
   readonly model?: string;
+  /**
+   * Reasoning controls forwarded as session/new request metadata.
+   *
+   * HONEST GAP (Slice 10 verification): the harness CLI's ACP adapter reads
+   * only `cwd` and `mcpServers` from session/new params
+   * (internal/chat/acp.go:178-212) and accepts only --provider/--model launch
+   * flags (internal/commands/chat.go:1720-1744). There is no native
+   * thinking/effort knob over ACP v1. The IDE forwards the chosen values in
+   * the JSON-RPC request envelope (the only vehicle that reaches the agent
+   * process) so a CLI that adopts the field receives it, and documents the
+   * gap in the UI rather than faking a payload knob.
+   */
+  readonly reasoning?: AcpReasoningControls;
+}
+
+export interface AcpReasoningControls {
+  /** Thinking token budget; 0 means off. */
+  readonly thinkingBudget: number;
+  /** Resolved effort level: "" | "low" | "medium" | "high". */
+  readonly effort: string;
 }
 
 export interface AcpSessionNewResult {

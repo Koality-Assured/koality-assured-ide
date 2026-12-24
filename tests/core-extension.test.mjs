@@ -270,7 +270,7 @@ test("koality-assured-core package.json manifest matches requirements", () => {
   assert.equal(lower.includes("microsoft.com"), false);
 });
 
-test("activate registers all 3 views, 5 commands, and 3 status bar items and deactivate disposes cleanly", async () => {
+test("activate registers all 3 views, 5 commands, and 6 status bar items and deactivate disposes cleanly", async () => {
   const mock = createMockVscode();
   const context = { subscriptions: [] };
 
@@ -294,8 +294,14 @@ test("activate registers all 3 views, 5 commands, and 3 status bar items and dea
     assert.equal(mock.registeredCommands.has(cmd), true, `Expected command ${cmd}`);
   }
 
-  assert.equal(mock.statusBarItems.length, 4);
-  assert.equal(mock.statusBarItems.every((item) => item.visible && !item.disposed), true);
+  // Slice 10 adds the prompt-cache metering item (visible) and the frontier
+  // deferral badge (hidden until a provider failure activates it).
+  assert.equal(mock.statusBarItems.length, 6);
+  assert.equal(mock.statusBarItems.every((item) => !item.disposed), true);
+  const deferralItem = mock.statusBarItems.find((item) => item.name === "Koality Frontier Deferral");
+  assert.ok(deferralItem);
+  assert.equal(deferralItem.visible, false);
+  assert.equal(mock.statusBarItems.filter((item) => item.visible).length, 5);
   assert.ok(context.subscriptions.length >= 11);
 
   await mock.api.commands.executeCommand("koality.compactSession");
