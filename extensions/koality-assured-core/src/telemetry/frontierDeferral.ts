@@ -43,6 +43,21 @@
  * single fixed 4,096-byte buffer; a read that fills the buffer is treated as
  * oversized and never parsed.
  *
+ * Check/use race: Node/libuv has no O_NOFOLLOW, so the content path (not the
+ * metadata race) is eliminated with an open-then-revalidate pattern:
+ * validate -> open (no content read) -> re-validate the OPENED state ->
+ * read bounded bytes FROM THE HANDLE (never re-opened by path). Invariant:
+ * outside file BYTES can never be read.
+ * - A swap to an outside junction after validation but before open yields a
+ *   refused re-validation (the post-open ancestor walk sees the reparse
+ *   point / outside resolution) with only a handle open + close occurring
+ *   (metadata access, never content).
+ * - A swap after the re-check cannot redirect the read: the fd is already
+ *   bound to the validated-open inode.
+ * - A swap out and back within the window cannot launder the fd either: the
+ *   opened handle's identity (dev/ino, fstat) must still match the path's
+ *   current lstat identity, else the read is refused.
+ *
  * Recovery: both badges clear after the next successful turn (end_turn).
  * The IDE never mutates the CLI's quota state and implements no breaker of
  * its own (it issues no provider requests itself).
@@ -421,18 +436,79 @@ export async function resolvePrimaryRepoRoot(
 }
 
 /**
- * Single bounded read of the quota-state file: `fs.open` + one `read` into a
- * fixed 4,096-byte buffer (allocation never scales with file size). A first
- * read that fills the cap means the file is oversized -> refuse WITHOUT
- * parsing truncated JSON.
+ * Post-open re-validation of the OPENED state (fail closed). The path's
+ * current physical state must still be reparse-free and contained (the
+ * ancestor walk catches a scratch->outside-junction swap), and the opened
+ * handle must be the regular, unaliased file the path currently refers to
+ * (fstat identity + lstat identity match closes swap-out-and-back windows).
+ */
+async function revalidateOpenedHandle(
+  root: string,
+  filePath: string,
+  handle: import("node:fs/promises").FileHandle
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  const physical = validatePhysicalForRead(root, filePath);
+  if (!physical.ok) {
+    return physical;
+  }
+  let pathStat;
+  let openedStat;
+  try {
+    pathStat = lstatSync(filePath);
+    openedStat = await handle.stat();
+  } catch {
+    return { ok: false, reason: "quota state file changed during validation; refusing to read" };
+  }
+  if (!openedStat.isFile()) {
+    return { ok: false, reason: "opened quota state handle is not a regular file; refusing to read" };
+  }
+  if (openedStat.nlink > 1) {
+    return { ok: false, reason: "quota state file is aliased (nlink > 1); refusing to read" };
+  }
+  if ((openedStat.ino > 0 || pathStat.ino > 0) && (openedStat.ino !== pathStat.ino || openedStat.dev !== pathStat.dev)) {
+    return {
+      ok: false,
+      reason: "quota state file changed identity between open and validation; refusing to read",
+    };
+  }
+  return { ok: true };
+}
+
+export type QuotaStateOpenHandle = import("node:fs/promises").FileHandle;
+
+export type QuotaStateOpen = (filePath: string) => Promise<QuotaStateOpenHandle>;
+
+async function defaultOpenQuotaStateFile(filePath: string): Promise<QuotaStateOpenHandle> {
+  const { open } = await import("node:fs/promises");
+  return open(filePath, "r");
+}
+
+/**
+ * Bounded, race-checked read of the quota-state file: open the path WITHOUT
+ * reading content, re-validate the opened state (physical walk + fstat/lstat
+ * identity), then read at most 4,096 bytes FROM THE HANDLE (fixed buffer,
+ * allocation never scales with file size; a first read that fills the cap is
+ * treated as oversized and the content is never parsed). The file is never
+ * re-opened by path after validation.
  */
 async function readBoundedQuotaStateFile(
-  filePath: string
+  root: string,
+  filePath: string,
+  options?: {
+    readonly preOpen?: () => void | Promise<void>;
+    readonly openImpl?: QuotaStateOpen;
+  }
 ): Promise<{ readonly ok: true; readonly text: string } | { readonly ok: false; readonly reason: string }> {
-  let handle: import("node:fs/promises").FileHandle;
+  if (options?.preOpen) {
+    try {
+      await options.preOpen();
+    } catch {
+      return { ok: false, reason: "pre-open probe failed; refusing to read" };
+    }
+  }
+  let handle: QuotaStateOpenHandle;
   try {
-    const { open } = await import("node:fs/promises");
-    handle = await open(filePath, "r");
+    handle = await (options?.openImpl ?? defaultOpenQuotaStateFile)(filePath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
     return {
@@ -440,8 +516,12 @@ async function readBoundedQuotaStateFile(
       reason: code === "ENOENT" ? "quota state file not found" : "quota state file unreadable",
     };
   }
-  const buffer = Buffer.alloc(MAX_QUOTA_STATE_BYTES);
   try {
+    const revalidated = await revalidateOpenedHandle(root, filePath, handle);
+    if (!revalidated.ok) {
+      return revalidated;
+    }
+    const buffer = Buffer.alloc(MAX_QUOTA_STATE_BYTES);
     const { bytesRead } = await handle.read(buffer, 0, MAX_QUOTA_STATE_BYTES, 0);
     if (bytesRead === MAX_QUOTA_STATE_BYTES) {
       return {
@@ -480,6 +560,18 @@ export async function readSecondaryQuotaState(
     readonly resolvePrimaryRoot?: (workspaceRoot: string) => Promise<string | undefined>;
     readonly gitBinaryPath?: string;
     readonly pathEnv?: string;
+    /**
+     * Race-probe seam (tests/diagnostics only): invoked after physical
+     * validation and BEFORE the file open, so a test can deterministically
+     * mutate the filesystem into the check/use race window. Production
+     * callers never set this.
+     */
+    readonly preOpen?: () => void | Promise<void>;
+    /**
+     * Test/diagnostic seam replacing the raw file open (e.g. to observe
+     * handle activity). Production callers never set this.
+     */
+    readonly openImpl?: QuotaStateOpen;
   }
 ): Promise<QuotaStateReadResult> {
   if (workspaceRoot.trim() === "") {
@@ -509,7 +601,10 @@ export async function readSecondaryQuotaState(
   if (!physical.ok) {
     return { state: null, degradeReason: physical.reason, rootSource };
   }
-  const file = await readBoundedQuotaStateFile(quotaPath);
+  const file = await readBoundedQuotaStateFile(root, quotaPath, {
+    preOpen: options?.preOpen,
+    openImpl: options?.openImpl,
+  });
   if (!file.ok) {
     return { state: null, degradeReason: file.reason, rootSource };
   }

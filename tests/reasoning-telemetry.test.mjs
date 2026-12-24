@@ -983,6 +983,106 @@ test("junctioned scratch cannot redirect the quota-state read outside the root",
   assert.match(dangling.degradeReason ?? "", /reparse point/);
 });
 
+test("check/use race: scratch swapped to an outside junction between validation and open is refused", async (t) => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, symlinkSync, statSync } =
+    await import("node:fs");
+  const os = await import("node:os");
+  const root = mkdtempSync(path.join(os.tmpdir(), "koality-race-"));
+  const outside = mkdtempSync(path.join(os.tmpdir(), "koality-race-out-"));
+  t.after(async () => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+
+  // A contained, harmless state file (no active lockout).
+  mkdirSync(path.join(root, "scratch"), { recursive: true });
+  writeFileSync(
+    path.join(root, "scratch", "quota_state.json"),
+    JSON.stringify({ exhausted: false }),
+    "utf8"
+  );
+  // Outside sentinel carrying an ACTIVE lockout: if the raced read happened,
+  // the old validate-then-open-then-read code would have surfaced it.
+  mkdirSync(path.join(outside, "scratch"), { recursive: true });
+  const sentinelPath = path.join(outside, "scratch", "quota_state.json");
+  const sentinel = JSON.stringify({ exhausted: true, reset_at: 9_999_999 });
+  writeFileSync(sentinelPath, sentinel, "utf8");
+  const sentinelBefore = statSync(sentinelPath);
+
+  // Observe handle activity through the reader's openImpl seam: the refused
+  // path must open + close the handle (metadata only) and NEVER read content
+  // into a buffer.
+  const { open: realOpen } = await import("node:fs/promises");
+  const reads = [];
+  const closes = [];
+  const opens = [];
+  const openImpl = async (filePath) => {
+    opens.push(filePath);
+    const handle = await realOpen(filePath, "r");
+    const boundRead = handle.read.bind(handle);
+    const boundClose = handle.close.bind(handle);
+    handle.read = (buffer, offset, length, position) => {
+      reads.push({ length, position });
+      return boundRead(buffer, offset, length, position);
+    };
+    handle.close = () => {
+      closes.push(handle.fd);
+      return boundClose();
+    };
+    return handle;
+  };
+  const quotaPath = path.join(root, "scratch", "quota_state.json");
+
+  const result = await readSecondaryQuotaState(root, {
+    nowSec: 5_000,
+    resolvePrimaryRoot: async () => root,
+    openImpl,
+    preOpen: () => {
+      // Deterministically reproduce the race: replace scratch with an
+      // outside junction exactly between validation and open.
+      rmSync(path.join(root, "scratch"), { recursive: true, force: true });
+      symlinkSync(path.join(outside, "scratch"), path.join(root, "scratch"), "junction");
+    },
+  });
+
+  assert.equal(result.state, null);
+  assert.match(
+    result.degradeReason ?? "",
+    /reparse point|outside the resolved root/
+  );
+  // Exactly one open, of the (now-junctioned) quota-state path.
+  assert.deepEqual(opens, [quotaPath]);
+  // Outside bytes never entered a buffer: zero content reads on the fd.
+  assert.deepEqual(reads, []);
+  // The refused handle was closed exactly once (metadata-only access).
+  assert.equal(closes.length, 1);
+  // The outside sentinel was untouched.
+  assert.equal(readFileSync(sentinelPath, "utf8"), sentinel);
+  const sentinelAfter = statSync(sentinelPath);
+  assert.equal(sentinelAfter.mtimeMs, sentinelBefore.mtimeMs);
+  assert.equal(sentinelAfter.size, sentinelBefore.size);
+
+  // Regression through the SAME instrumented reader: with the junction
+  // cleaned up, the contained state still parses normally (one bounded read,
+  // one close).
+  rmSync(path.join(root, "scratch"), { recursive: true, force: true });
+  mkdirSync(path.join(root, "scratch"), { recursive: true });
+  writeFileSync(
+    path.join(root, "scratch", "quota_state.json"),
+    JSON.stringify({ exhausted: true, reset_at: 9_000 }),
+    "utf8"
+  );
+  const normal = await readSecondaryQuotaState(root, {
+    nowSec: 5_000,
+    resolvePrimaryRoot: async () => root,
+    openImpl,
+  });
+  assert.deepEqual(normal.state, { exhausted: true, remainingSec: 4_000 });
+  assert.equal(reads.length, 1);
+  assert.ok(reads[0].length <= 4_096);
+  assert.equal(closes.length, 2);
+});
+
 test("primary root resolution mirrors GetPrimaryRepoRoot fast path and git probe", async (t) => {
   const { mkdtempSync, mkdirSync, rmSync } = await import("node:fs");
   const os = await import("node:os");
