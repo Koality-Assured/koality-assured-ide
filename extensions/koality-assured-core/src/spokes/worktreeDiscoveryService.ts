@@ -69,6 +69,40 @@ function truncateArea(area: string): string {
   return `${area.slice(0, MAX_AREA_LENGTH - AREA_TRUNCATION_MARKER.length)}${AREA_TRUNCATION_MARKER}`;
 }
 
+/**
+ * Reads a claim source with the shared size cap. The stat-then-read
+ * sequence has a benign race: a file that grows between stat and read is
+ * still caught by the post-read size re-check below, so no unbounded
+ * content is ever parsed.
+ */
+async function readBoundedClaimJson(
+  filePath: string,
+  label: string,
+  warnings: string[],
+): Promise<string | undefined> {
+  try {
+    const info = await stat(filePath);
+    if (info.size > MAX_CLAIM_FILE_BYTES) {
+      warnings.push(
+        `Oversized ${label} (${info.size} bytes exceeds the ${MAX_CLAIM_FILE_BYTES} byte limit); skipped.`,
+      );
+      return undefined;
+    }
+    const text = await readFile(filePath, "utf8");
+    if (Buffer.byteLength(text, "utf8") > MAX_CLAIM_FILE_BYTES) {
+      warnings.push(
+        `Oversized ${label} (grew between stat and read beyond the ${MAX_CLAIM_FILE_BYTES} byte limit); skipped.`,
+      );
+      return undefined;
+    }
+    return text;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    warnings.push(`Corrupted ${label}: ${msg}`);
+    return undefined;
+  }
+}
+
 function parseAreasField(raw: Record<string, unknown>): readonly string[] {
   let areas: string[];
   if (Array.isArray(raw.areas)) {
@@ -629,17 +663,11 @@ export class WorktreeDiscoveryService {
         const slugCandidate = fileName.endsWith(".claim.json")
           ? fileName.slice(0, -".claim.json".length)
           : fileName.slice(0, -".json".length);
+        const text = await readBoundedClaimJson(filePath, `claim file '${fileName}'`, warnings);
+        if (text === undefined) {
+          continue;
+        }
         try {
-          // Bounded claim metadata: skip oversized claim files entirely
-          // with a degraded marker instead of reading them in full.
-          const fileInfo = await stat(filePath);
-          if (fileInfo.size > MAX_CLAIM_FILE_BYTES) {
-            warnings.push(
-              `Oversized claim file '${fileName}' (${fileInfo.size} bytes exceeds the ${MAX_CLAIM_FILE_BYTES} byte limit); skipped.`,
-            );
-            continue;
-          }
-          const text = await readFile(filePath, "utf8");
           const parsed = JSON.parse(text) as unknown;
           if (!isPlainObject(parsed)) {
             warnings.push(`Invalid claim file structure in ${fileName}`);
@@ -682,8 +710,15 @@ export class WorktreeDiscoveryService {
       if (isUncPath(manifestPath) || !existsSync(manifestPath)) {
         continue;
       }
+      const text = await readBoundedClaimJson(
+        manifestPath,
+        `claims file '${path.basename(manifestPath)}'`,
+        warnings,
+      );
+      if (text === undefined) {
+        continue;
+      }
       try {
-        const text = await readFile(manifestPath, "utf8");
         const parsed = JSON.parse(text) as unknown;
         const items: unknown[] = Array.isArray(parsed)
           ? parsed

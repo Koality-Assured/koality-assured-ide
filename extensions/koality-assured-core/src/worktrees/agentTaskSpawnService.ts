@@ -1,6 +1,6 @@
-import { execFile } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+﻿import { execFile } from "node:child_process";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { mkdir, lstat, open, unlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
@@ -72,23 +72,86 @@ function isPhysicallyWithin(child: string, parent: string): boolean {
 /**
  * Resolves the deepest existing ancestor of `target` to its physical
  * (realpath) location so junctions, symlinks, and `..` hops are detected
- * even when the final path does not exist yet.
+ * even when the final path does not exist yet. The entry itself is probed
+ * with lstat so reparse points (symlinks/junctions on Windows, symlinks on
+ * POSIX) are reported explicitly and writes through redirects can be
+ * refused outright.
  */
-function deepestExistingPhysical(target: string): string {
+interface ExistingPathEntry {
+  readonly physical: string;
+  readonly isReparsePoint: boolean;
+}
+
+function deepestExistingEntry(target: string): ExistingPathEntry {
   let current = target;
   for (;;) {
-    if (existsSync(current)) {
+    let info;
+    try {
+      info = lstatSync(current);
+    } catch {
+      info = undefined;
+    }
+    if (info) {
+      let physical = current;
       try {
-        return realpathSync(current);
+        physical = realpathSync(current);
       } catch {
-        return current;
+        // Keep the lexical path when the entry cannot be resolved (e.g. a
+        // dangling reparse point); the reparse check below still applies.
       }
+      return { physical, isReparsePoint: info.isSymbolicLink() };
     }
     const parent = path.dirname(current);
     if (parent === current) {
-      return current;
+      return { physical: current, isReparsePoint: false };
     }
     current = parent;
+  }
+}
+
+/**
+ * Inspects an existing claim-manifest entry (or returns undefined when
+ * absent) using lstat so reparse points keep their own identity.
+ */
+async function inspectExistingClaimTarget(claimFilePath: string) {
+  try {
+    return await lstat(claimFilePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return undefined;
+    }
+    throw err;
+  }
+}
+
+function aliasedClaimTargetError(claimFilePath: string, nlink: number): Error {
+  return new Error(
+    `Isolated worktree spawn aborted: existing claim manifest "${claimFilePath}" is aliased (symbolic link or nlink=${nlink}); refusing to overwrite content outside the worktree.`,
+  );
+}
+
+/**
+ * Writes a claim manifest with exclusive-create semantics so a hardlink
+ * alias can never overwrite outside content through the in-workspace path:
+ * an existing entry is inspected with lstat first â€” symbolic links and
+ * multi-link files (nlink > 1, aliasing suspected) are refused outright;
+ * a plain stale entry (nlink === 1) is unlinked â€” which removes only this
+ * directory entry, leaving any other link and its data intact â€” and the
+ * fresh manifest is then exclusive-created.
+ */
+async function writeClaimManifest(claimFilePath: string, payload: string): Promise<void> {
+  const existing = await inspectExistingClaimTarget(claimFilePath);
+  if (existing) {
+    if (existing.isSymbolicLink() || existing.nlink > 1) {
+      throw aliasedClaimTargetError(claimFilePath, existing.nlink);
+    }
+    await unlink(claimFilePath);
+  }
+  const handle = await open(claimFilePath, "wx");
+  try {
+    await handle.writeFile(payload);
+  } finally {
+    await handle.close();
   }
 }
 
@@ -203,10 +266,15 @@ export async function spawnAgentTask(options: AgentTaskSpawnOptions): Promise<Ag
     );
   }
   const ensureInsideWorkspaceRoot = (candidate: string, label: string): void => {
-    const physical = deepestExistingPhysical(candidate);
-    if (!isPhysicallyWithin(physical, rootPhysical)) {
+    const entry = deepestExistingEntry(candidate);
+    if (entry.isReparsePoint) {
       throw new Error(
-        `Isolated worktree spawn aborted: ${label} resolves to "${physical}", outside the workspace root; refusing to create worktrees or write claim manifests.`,
+        `Isolated worktree spawn aborted: ${label} is a reparse point (symlink/junction); refusing to write through redirected paths.`,
+      );
+    }
+    if (!isPhysicallyWithin(entry.physical, rootPhysical)) {
+      throw new Error(
+        `Isolated worktree spawn aborted: ${label} resolves to "${entry.physical}", outside the workspace root; refusing to create worktrees or write claim manifests.`,
       );
     }
   };
@@ -217,6 +285,15 @@ export async function spawnAgentTask(options: AgentTaskSpawnOptions): Promise<Ag
     throw new Error(
       `Isolated worktree spawn aborted: the worktree directory for slug '${slug}' escapes scratch/worktrees; refusing to create worktrees or write claim manifests.`,
     );
+  }
+
+  // Pre-flight the claim manifest target BEFORE creating anything: an
+  // aliased existing entry (symbolic link or hardlinked, nlink > 1) aborts
+  // the whole spawn so no worktree is created and no outside content can
+  // be overwritten through the alias.
+  const existingClaim = await inspectExistingClaimTarget(claimFilePath);
+  if (existingClaim && (existingClaim.isSymbolicLink() || existingClaim.nlink > 1)) {
+    throw aliasedClaimTargetError(claimFilePath, existingClaim.nlink);
   }
 
   if (existsSync(targetPath)) {
@@ -243,7 +320,7 @@ export async function spawnAgentTask(options: AgentTaskSpawnOptions): Promise<Ag
         encoding: "utf8",
       },
     );
-    await writeFile(
+    await writeClaimManifest(
       claimFilePath,
       `${JSON.stringify(
         {
@@ -258,7 +335,6 @@ export async function spawnAgentTask(options: AgentTaskSpawnOptions): Promise<Ag
         null,
         2,
       )}\n`,
-      "utf8",
     );
     return {
       slug,

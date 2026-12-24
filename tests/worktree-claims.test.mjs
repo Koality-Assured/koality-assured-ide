@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -1087,7 +1088,7 @@ test("spawnAgentTask fallback fails closed when scratch/worktrees is a junction 
           harnessBinaryPath: "nonexistent-harness-xyz",
           gitBinaryPath: "git",
         }),
-      (err) => /outside the workspace root/.test(err.message),
+      (err) => /reparse point|outside the workspace root/.test(err.message),
     );
 
     assert.deepEqual(readdirSync(outsideDir), ["sentinel.txt"]);
@@ -1295,6 +1296,168 @@ test("WorktreeClaimWatcher gives up with documented degradation after the bounde
     assert.equal(changes, changesAtDegrade, "degraded watcher must stay inert");
 
     watcher.dispose();
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
+function initSpawnRepo(repoDir) {
+  mkdirSync(repoDir, { recursive: true });
+  const runGit = (args, cwd = repoDir) =>
+    execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  runGit(["init", "-b", "main"]);
+  runGit(["config", "user.name", "Test User"]);
+  runGit(["config", "user.email", "test@example.com"]);
+  writeFileSync(path.join(repoDir, "README.md"), "# main\n", "utf8");
+  runGit(["add", "README.md"]);
+  runGit(["commit", "-m", "chore: init"]);
+  return runGit;
+}
+
+test("spawnAgentTask fallback refuses hardlink-aliased claim targets and reparse-point redirects, failing closed with zero outside writes", async () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "koality-wt-alias-"));
+  try {
+    const repoDir = path.join(tempDir, "main-repo");
+    initSpawnRepo(repoDir);
+
+    const outsideDir = path.join(tempDir, "outside-vault");
+    mkdirSync(outsideDir, { recursive: true });
+    const sentinelPath = path.join(outsideDir, "sentinel.txt");
+    const sentinelContent = "sentinel-data-do-not-overwrite\n";
+    writeFileSync(sentinelPath, sentinelContent, "utf8");
+
+    // 1. Hardlink alias: the in-workspace claim target is a second link to
+    //    the outside sentinel (nlink === 2). The fallback must refuse
+    //    outright instead of overwriting outside content through the alias.
+    const worktreesDir = path.join(repoDir, "scratch", "worktrees");
+    mkdirSync(worktreesDir, { recursive: true });
+    const aliasedClaim = path.join(worktreesDir, "victim.claim.json");
+    linkSync(sentinelPath, aliasedClaim);
+
+    await assert.rejects(
+      () =>
+        spawnAgentTask({
+          workspaceRoot: repoDir,
+          slug: "victim",
+          areas: ["docs"],
+          agent: "koality-ide",
+          harnessBinaryPath: "nonexistent-harness-xyz",
+          gitBinaryPath: "git",
+        }),
+      (err) => /aliased|nlink=2/.test(err.message),
+    );
+
+    // The outside sentinel is UNCHANGED and the in-workspace hardlink still
+    // resolves to the same (untouched) content; no worktree was created.
+    assert.equal(readFileSync(sentinelPath, "utf8"), sentinelContent);
+    assert.equal(readFileSync(aliasedClaim, "utf8"), sentinelContent);
+    assert.equal(existsSync(path.join(worktreesDir, "victim")), false);
+
+    // 2. Stale plain claim file (nlink === 1): unlinked (only that directory
+    //    entry) and exclusive-created fresh; outside data is untouched.
+    writeFileSync(path.join(worktreesDir, "stale-task.claim.json"), "{ stale }\n", "utf8");
+    const staleResult = await spawnAgentTask({
+      workspaceRoot: repoDir,
+      slug: "stale-task",
+      areas: ["docs"],
+      agent: "koality-ide",
+      harnessBinaryPath: "nonexistent-harness-xyz",
+      gitBinaryPath: "git",
+    });
+    assert.equal(staleResult.mode, "local-fallback");
+    const staleClaim = JSON.parse(
+      readFileSync(path.join(worktreesDir, "stale-task.claim.json"), "utf8"),
+    );
+    assert.equal(staleClaim.slug, "stale-task");
+    assert.equal(staleClaim.agent, "koality-ide");
+    assert.equal(readFileSync(sentinelPath, "utf8"), sentinelContent);
+
+    // 3. In-workspace junction redirect: scratch/worktrees -> docs passes
+    //    the inside-root physical check, so reparse points are refused
+    //    outright and nothing is written through the redirect.
+    const docsDir = path.join(repoDir, "docs");
+    mkdirSync(docsDir, { recursive: true });
+    const docsSentinel = path.join(docsDir, "spec.md");
+    const docsSentinelContent = "# docs spec\n";
+    writeFileSync(docsSentinel, docsSentinelContent, "utf8");
+    rmSync(worktreesDir, { recursive: true, force: true });
+    symlinkSync(docsDir, worktreesDir, "junction");
+
+    await assert.rejects(
+      () =>
+        spawnAgentTask({
+          workspaceRoot: repoDir,
+          slug: "docs-victim",
+          areas: ["docs"],
+          agent: "koality-ide",
+          harnessBinaryPath: "nonexistent-harness-xyz",
+          gitBinaryPath: "git",
+        }),
+      (err) => /reparse point/.test(err.message),
+    );
+
+    assert.equal(existsSync(path.join(docsDir, "docs-victim")), false);
+    assert.equal(existsSync(path.join(docsDir, "docs-victim.claim.json")), false);
+    assert.equal(readFileSync(docsSentinel, "utf8"), docsSentinelContent);
+
+    // 4. With a REAL scratch/worktrees directory the flow is unaffected.
+    rmSync(worktreesDir, { recursive: true, force: true });
+    mkdirSync(worktreesDir, { recursive: true });
+    const okResult = await spawnAgentTask({
+      workspaceRoot: repoDir,
+      slug: "normal-task",
+      areas: ["docs"],
+      agent: "koality-ide",
+      harnessBinaryPath: "nonexistent-harness-xyz",
+      gitBinaryPath: "git",
+    });
+    assert.equal(okResult.mode, "local-fallback");
+    assert.equal(
+      existsSync(path.join(worktreesDir, "normal-task.claim.json")),
+      true,
+    );
+    assert.equal(readFileSync(docsSentinel, "utf8"), docsSentinelContent);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
+test("legacy .harness-claims.json manifest honors the 256 KiB cap with the same oversized-skip warning", async () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "koality-wt-manifest-"));
+  try {
+    const manifestPath = path.join(tempDir, ".harness-claims.json");
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({ slug: "giant", padding: "p".repeat(8 * 1024 * 1024) }),
+      "utf8",
+    );
+
+    const discovery = new WorktreeDiscoveryService({
+      harnessBinaryPath: "nonexistent-harness-xyz",
+    });
+    const result = await discovery.discover(tempDir);
+    assert.equal(result.isGitRepo, false);
+    assert.equal(
+      result.claimReport.claims.some((claim) => claim.slug === "giant"),
+      false,
+      "oversized legacy manifests must be skipped entirely",
+    );
+    assert.ok(
+      result.claimReport.warnings.some((warning) =>
+        warning.includes("Oversized claims file '.harness-claims.json'"),
+      ),
+    );
+
+    // A small legacy manifest is still parsed normally.
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({ slug: "small", agent: "agent-small", areas: ["docs"], created_at: new Date().toISOString() }),
+      "utf8",
+    );
+    const smallResult = await discovery.discover(tempDir);
+    const smallClaim = smallResult.claimReport.claims.find((claim) => claim.slug === "small");
+    assert.ok(smallClaim);
+    assert.deepEqual(smallClaim.areas, ["docs"]);
   } finally {
     rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   }
