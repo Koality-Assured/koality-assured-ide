@@ -235,6 +235,7 @@ export class SemanticMergePanel implements Disposable {
   <div class="toolbar">
     <span class="status">
       ${conflicts.length} conflict(s), ${escapeHtml(String(merge.cleanRegionCount))} clean region(s)
+      ${merge.degraded ? "- [degraded diff: manual resolution required, no auto-merge]" : ""}
       ${unresolved.length > 0 ? `- ${unresolved.length} unresolved` : "- all resolved"}
       ${state.filePath ? `- target: ${escapeHtml(this.clamp(state.filePath))}` : "(preview only)"}
     </span>

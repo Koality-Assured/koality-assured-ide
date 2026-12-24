@@ -49,6 +49,11 @@ export const DEFAULT_DIFF_MAX_COMPARISON_UNITS_SERVICE = 1_000_000;
 export const MAX_RESULT_HUNKS = 12;
 /** Run-start timestamps retained for cadence telemetry (bounded). */
 const MAX_RUN_TELEMETRY_ENTRIES = 512;
+/**
+ * Completed (final-result emitted) entries retained for inspection. Pruned
+ * beyond this bound so per-turn unique keys cannot accumulate unboundedly.
+ */
+const MAX_COMPLETED_RETAINED = 8;
 
 export interface StreamingDiffDiagnostics {
   readonly suppressed: boolean;
@@ -167,6 +172,7 @@ export class StreamingDiffService {
   private readonly scheduler: TimerScheduler;
   private readonly now: () => number;
   private readonly entries = new Map<string, OverlayEntry>();
+  private readonly completedKeys: string[] = [];
   private disposed = false;
 
   private runsScheduled = 0;
@@ -296,6 +302,10 @@ export class StreamingDiffService {
     entry.streaming = false;
     entry.needsAnotherRun = false;
     this.entries.delete(fileKey);
+    const completedIndex = this.completedKeys.indexOf(fileKey);
+    if (completedIndex >= 0) {
+      this.completedKeys.splice(completedIndex, 1);
+    }
   }
 
   getSnapshot(fileKey: string): StreamingDiffEntrySnapshot | undefined {
@@ -392,10 +402,18 @@ export class StreamingDiffService {
         maxComparisonUnits: this.maxComparisonUnits,
       });
       while (task.step(DEFAULT_DIFF_SLICE_UNITS)) {
+        // The key may have been cancelled while this slice ran; never resume
+        // work for a removed entry.
+        if (this.entries.get(entry.fileKey) !== entry) {
+          entry.running = false;
+          return;
+        }
         // Yield to the event loop between slices; never hold the extension
         // host across a whole diff.
         await new Promise<void>((resolve) => this.yieldExecutor(resolve));
-        if (this.disposed) {
+        if (this.disposed || this.entries.get(entry.fileKey) !== entry) {
+          // Cancelled or disposed mid-run: no result may be emitted for a
+          // removed key (prevents stale publications racing cancellation).
           entry.running = false;
           return;
         }
@@ -416,6 +434,12 @@ export class StreamingDiffService {
       this.runStarts.shift();
     }
     this.runStarts.push(startedAt);
+
+    // Cancelled between the final slice and publication: drop silently.
+    if (this.entries.get(entry.fileKey) !== entry) {
+      entry.running = false;
+      return;
+    }
 
     const stale = entry.version !== snapshotVersion;
     const final = !entry.streaming && !stale;
@@ -449,12 +473,37 @@ export class StreamingDiffService {
     if (this.disposed) {
       return;
     }
+    // Bounded retention: completed keys are pruned after their final emission
+    // so per-turn unique keys cannot accumulate unboundedly. Only the last
+    // MAX_COMPLETED_RETAINED completed entries stay inspectable.
+    if (final) {
+      this.retireCompletedKey(entry.fileKey);
+    }
     if (stale || (entry.needsAnotherRun && !final)) {
       entry.needsAnotherRun = false;
       this.scheduleRun(entry);
     } else if (entry.needsAnotherRun) {
       entry.needsAnotherRun = false;
       void this.runDiff(entry);
+    }
+  }
+
+  /**
+   * Marks a key as completed (final result emitted) and prunes the oldest
+   * completed entries beyond the bounded retention window. Active entries
+   * are never pruned here.
+   */
+  private retireCompletedKey(fileKey: string): void {
+    const existingIndex = this.completedKeys.indexOf(fileKey);
+    if (existingIndex >= 0) {
+      this.completedKeys.splice(existingIndex, 1);
+    }
+    this.completedKeys.push(fileKey);
+    while (this.completedKeys.length > MAX_COMPLETED_RETAINED) {
+      const oldest = this.completedKeys.shift();
+      if (oldest !== undefined && this.entries.get(oldest)?.streaming === false) {
+        this.entries.delete(oldest);
+      }
     }
   }
 }

@@ -73,6 +73,8 @@ export interface LineDiffTask {
   readonly finished: boolean;
   /** True when the exact Myers diff completed within the budget. */
   readonly exact: boolean;
+  /** Comparison units consumed by the most recent `step()` call. */
+  readonly lastStepUnits: number;
   /** Valid only once `finished`; throws otherwise. */
   result(): LineDiffResult;
 }
@@ -90,16 +92,19 @@ function positiveInt(value: number | undefined, fallback: number): number {
     : fallback;
 }
 
-/** Splits text into lines without terminators; trailing newline yields no extra line. */
+/**
+ * Splits text into *terminated* lines: each element is a line's content, and
+ * a trailing "" element represents the final newline terminator, so
+ * `lines.join("\n")` always reconstructs the exact input. This preserves the
+ * EOF-newline distinction: `splitLines("x\n")` → `["x", ""]` vs
+ * `splitLines("x")` → `["x"]`, so a newline-only edit produces a real hunk
+ * instead of disappearing. Empty text yields [] (no lines, no terminator).
+ */
 export function splitLines(text: string): string[] {
   if (text.length === 0) {
     return [];
   }
-  const lines = text.split("\n");
-  if (lines.length > 0 && lines[lines.length - 1] === "") {
-    lines.pop();
-  }
-  return lines;
+  return text.split("\n");
 }
 
 function countOccurrences(lines: readonly string[]): Map<string, number> {
@@ -372,6 +377,7 @@ export function createLineDiffTask(
       step: () => false,
       finished: true,
       exact: true,
+      lastStepUnits: 0,
       result: () => result,
     };
   }
@@ -382,6 +388,7 @@ export function createLineDiffTask(
       step: () => false,
       finished: true,
       exact: false,
+      lastStepUnits: 0,
       result: () => result,
     };
   }
@@ -429,6 +436,7 @@ export function createLineDiffTask(
       step: () => false,
       finished: true,
       exact: true,
+      lastStepUnits: 0,
       result: () => result,
     };
   };
@@ -466,6 +474,32 @@ export function createLineDiffTask(
   let foundD = -1;
   let finished = false;
   let unitsUsed = 0;
+  let lastStepUnits = 0;
+  const sliceUsedRef = { value: 0 };
+  // Strict per-step budgeting: a cell whose snake extension crosses the step
+  // budget is suspended mid-snake and resumed by the next step() call.
+  let resume: { k: number; x: number; y: number } | undefined;
+
+  /** Extends the snake for cell `k` respecting the strict slice budget. */
+  const extendSnakeWithBudget = (
+    k: number,
+    startX: number,
+    startY: number,
+    maxSliceUnits: number,
+  ): { x: number; y: number; suspended: boolean } => {
+    let x = startX;
+    let y = startY;
+    while (x < n && y < m && middleOld[x] === middleNew[y]) {
+      if (sliceUsedRef.value >= maxSliceUnits) {
+        return { x, y, suspended: true };
+      }
+      x += 1;
+      y += 1;
+      sliceUsedRef.value += 1;
+      unitsUsed += 1;
+    }
+    return { x, y, suspended: false };
+  };
 
   const task: LineDiffTask = {
     step(maxSliceUnitsRaw: number): boolean {
@@ -473,8 +507,27 @@ export function createLineDiffTask(
         return false;
       }
       const maxSliceUnits = Math.max(1, Math.floor(maxSliceUnitsRaw));
-      let sliceUsed = 0;
+      sliceUsedRef.value = 0;
       while (!finished) {
+        if (resume) {
+          const { k, x: resumeX, y: resumeY } = resume;
+          resume = undefined;
+          const snake = extendSnakeWithBudget(k, resumeX, resumeY, maxSliceUnits);
+          if (snake.suspended) {
+            resume = { k, x: snake.x, y: snake.y };
+            break;
+          }
+          v[k + maxD] = snake.x;
+          sliceUsedRef.value += 1;
+          unitsUsed += 1;
+          if (snake.x >= n && snake.y >= m) {
+            foundD = d;
+            finished = true;
+            break;
+          }
+          kNext += 2;
+          continue;
+        }
         if (kNext > d) {
           d += 1;
           if (d > maxD) {
@@ -484,7 +537,7 @@ export function createLineDiffTask(
           snapshots.push(v.slice());
           kNext = -d;
         }
-        while (kNext <= d && sliceUsed < maxSliceUnits) {
+        while (kNext <= d && sliceUsedRef.value < maxSliceUnits) {
           const k = kNext;
           let x: number;
           if (k === -d || (k !== d && v[k - 1 + maxD] < v[k + 1 + maxD])) {
@@ -492,34 +545,37 @@ export function createLineDiffTask(
           } else {
             x = v[k - 1 + maxD] + 1;
           }
-          let y = x - k;
-          while (x < n && y < m && middleOld[x] === middleNew[y]) {
-            x += 1;
-            y += 1;
-            sliceUsed += 1;
-            unitsUsed += 1;
+          const y = x - k;
+          const snake = extendSnakeWithBudget(k, x, y, maxSliceUnits);
+          if (snake.suspended) {
+            resume = { k, x: snake.x, y: snake.y };
+            break;
           }
-          v[k + maxD] = x;
+          v[k + maxD] = snake.x;
+          sliceUsedRef.value += 1;
           unitsUsed += 1;
-          sliceUsed += 1;
-          if (x >= n && y >= m) {
+          if (snake.x >= n && snake.y >= m) {
             foundD = d;
             finished = true;
             break;
           }
           kNext += 2;
         }
-        if (sliceUsed >= maxSliceUnits && !finished) {
-          return true;
+        if (sliceUsedRef.value >= maxSliceUnits && !finished) {
+          break;
         }
       }
-      return false;
+      lastStepUnits = sliceUsedRef.value;
+      return !finished;
     },
     get finished(): boolean {
       return finished;
     },
     get exact(): boolean {
       return foundD >= 0;
+    },
+    get lastStepUnits(): number {
+      return lastStepUnits;
     },
     result(): LineDiffResult {
       if (!finished) {

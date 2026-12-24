@@ -938,7 +938,16 @@ export async function activate(
     const pending = pendingMerge;
     if (!pending) {
       return {
-        merge: { mergedLines: [], mergedText: "", conflicts: [], cleanRegionCount: 0, conflicted: false, variant: "myers", trailingNewline: false },
+        merge: {
+          mergedLines: [],
+          mergedText: "",
+          conflicts: [],
+          cleanRegionCount: 0,
+          conflicted: false,
+          variant: "myers",
+          trailingNewline: false,
+          degraded: false,
+        },
         label: "No pending merge",
         baseText: "",
         resolvedChoices: new Map(),

@@ -41,6 +41,7 @@ export interface StructureSnapshot {
   readonly parenDepth: number;
   readonly inString: boolean;
   readonly inBlockComment: boolean;
+  readonly inLineComment: boolean;
   readonly endsAtLineBoundary: boolean;
   /** All tracked depths are zero and no string/comment is open. */
   readonly balanced: boolean;
@@ -165,12 +166,16 @@ export class IncrementalStructureParser {
     const inString =
       this.state === "single-quote" || this.state === "double-quote" || this.state === "template";
     const inBlockComment = this.state === "block-comment";
+    const inLineComment = this.state === "line-comment";
     const balanced =
       this.braceDepth === 0 &&
       this.bracketDepth === 0 &&
       this.parenDepth === 0 &&
       !inString &&
-      !inBlockComment;
+      !inBlockComment &&
+      // A line comment only ends at a newline; while one is open the tail is
+      // not a stable boundary even if the trailing characters look like one.
+      !inLineComment;
     // Find the last non-whitespace char in the tail (bounded scan).
     let endsAtLineBoundary = false;
     const limit = Math.min(bufferTail.length, TRAILING_SCAN_LIMIT);
@@ -189,6 +194,7 @@ export class IncrementalStructureParser {
       parenDepth: this.parenDepth,
       inString,
       inBlockComment,
+      inLineComment,
       endsAtLineBoundary,
       balanced,
       stable: balanced && endsAtLineBoundary,

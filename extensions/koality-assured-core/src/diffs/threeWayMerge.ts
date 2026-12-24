@@ -23,7 +23,7 @@
  * for this slice.
  */
 
-import { runLineDiff, type DiffHunk, type DiffVariant } from "./diffEngine.ts";
+import { runLineDiff, splitLines, type DiffHunk, type DiffVariant } from "./diffEngine.ts";
 
 export type MergeResolutionChoice = "ours" | "theirs" | "base";
 
@@ -63,14 +63,26 @@ export interface ThreeWayMergeResult {
   readonly cleanRegionCount: number;
   readonly conflicted: boolean;
   readonly variant: DiffVariant;
-  /** True when the inputs end with a newline (preserved by resolutions). */
+  /**
+   * True when the merge text ends with a newline terminator (derived from
+   * the terminated-line representation of the merged output).
+   */
   readonly trailingNewline: boolean;
+  /**
+   * True when either side's diff degraded (comparison budget exhausted /
+   * oversized input). Degraded merges are never auto-merged: the whole file
+   * is surfaced as one manual conflict region so no edit can be silently
+   * dropped.
+   */
+  readonly degraded: boolean;
 }
 
 export interface MergeThreeWayOptions {
   readonly variant?: DiffVariant;
   /** Max backward lines scanned when locating the enclosing symbol anchor. */
   readonly maxSymbolScanLines?: number;
+  /** Passed through to the diff engine (bounds the comparison budget). */
+  readonly maxComparisonUnits?: number;
 }
 
 const DEFAULT_SYMBOL_SCAN_LINES = 2_000;
@@ -144,6 +156,7 @@ function clampAnchor(line: string): string {
 
 interface SideChangeList {
   readonly segments: MergeSideSegment[];
+  readonly degraded: boolean;
 }
 
 function collectChangeList(
@@ -151,9 +164,13 @@ function collectChangeList(
   sideText: string,
   side: "ours" | "theirs",
   variant: DiffVariant,
+  maxComparisonUnits?: number,
 ): SideChangeList {
-  const diff = runLineDiff(baseText, sideText, { variant });
-  return { segments: diff.hunks.map((hunk) => ({ hunk, side })) };
+  const diff = runLineDiff(baseText, sideText, {
+    variant,
+    ...(maxComparisonUnits !== undefined ? { maxComparisonUnits } : {}),
+  });
+  return { segments: diff.hunks.map((hunk) => ({ hunk, side })), degraded: diff.degraded };
 }
 
 function groupOverlappingSegments(
@@ -251,14 +268,56 @@ export function mergeThreeWay(
 ): ThreeWayMergeResult {
   const variant = options.variant ?? "myers";
   const maxScan = options.maxSymbolScanLines ?? DEFAULT_SYMBOL_SCAN_LINES;
-  const trailingNewline = /\n$/.test(baseText) || /\n$/.test(oursText) || /\n$/.test(theirsText);
-  const baseLines = baseText.length > 0 ? baseText.split("\n") : [];
-  if (baseLines.length > 0 && baseLines[baseLines.length - 1] === "") {
-    baseLines.pop();
-  }
+  // Terminated-line representation (see diffEngine.splitLines): the trailing
+  // "" element encodes the final newline so EOF-newline-only edits produce
+  // real regions, and `lines.join("\n")` reconstructs text exactly.
+  const baseLines = splitLines(baseText);
 
-  const ours = collectChangeList(baseText, oursText, "ours", variant);
-  const theirs = collectChangeList(baseText, theirsText, "theirs", variant);
+  const ours = collectChangeList(baseText, oursText, "ours", variant, options.maxComparisonUnits);
+  const theirs = collectChangeList(baseText, theirsText, "theirs", variant, options.maxComparisonUnits);
+
+  // Degraded diff (budget exhausted / oversized input): never auto-merge.
+  // Classify the entire file as one manual conflict region carrying both
+  // sides' full texts so no edit can be silently dropped.
+  if (ours.degraded || theirs.degraded) {
+    const anchor =
+      findNearestSymbolAnchor(baseLines, baseLines.length, maxScan) ?? "@degraded-diff";
+    const mergedStart = 0;
+    const mergedLines = [
+      `<<<<<<< ours (${anchor})`,
+      ...splitLines(oursText),
+      "||||||| base",
+      ...baseLines,
+      "=======",
+      ...splitLines(theirsText),
+      `>>>>>>> theirs (${anchor})`,
+    ];
+    const conflicts: MergeConflict[] = [
+      {
+        index: 0,
+        semanticAnchorLine: anchor.startsWith("@") ? undefined : anchor,
+        semanticKey: anchor,
+        baseStart: 0,
+        baseEnd: baseLines.length,
+        baseLines: [...baseLines],
+        oursLines: splitLines(oursText),
+        theirsLines: splitLines(theirsText),
+        mergedStart,
+        mergedEnd: mergedLines.length,
+      },
+    ];
+    const mergedText = mergedLines.join("\n");
+    return {
+      mergedLines,
+      mergedText,
+      conflicts,
+      cleanRegionCount: 0,
+      conflicted: true,
+      variant,
+      trailingNewline: mergedLines.length > 0 && mergedLines[mergedLines.length - 1] === "",
+      degraded: true,
+    };
+  }
 
   const groups = groupOverlappingSegments([...ours.segments, ...theirs.segments]);
 
@@ -340,7 +399,7 @@ export function mergeThreeWay(
   }
   pushBaseRange(baseLines.length);
 
-  const mergedText = mergedLines.join("\n") + (trailingNewline && mergedLines.length > 0 ? "\n" : "");
+  const mergedText = mergedLines.join("\n");
   return {
     mergedLines,
     mergedText,
@@ -348,7 +407,8 @@ export function mergeThreeWay(
     cleanRegionCount,
     conflicted: conflicts.length > 0,
     variant,
-    trailingNewline,
+    trailingNewline: mergedLines.length > 0 && mergedLines[mergedLines.length - 1] === "",
+    degraded: false,
   };
 }
 
@@ -380,7 +440,7 @@ export function resolveConflicts(
       ...replacement,
     );
   }
-  return lines.join("\n") + (result.trailingNewline && lines.length > 0 ? "\n" : "");
+  return lines.join("\n");
 }
 
 /** Resolves a single conflict (convenience wrapper over resolveConflicts). */
