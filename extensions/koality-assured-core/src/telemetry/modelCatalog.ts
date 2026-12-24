@@ -195,6 +195,20 @@ export function formatCostUsd(valueUsd: number): string {
   return `$${Math.max(0, valueUsd).toFixed(4)}`;
 }
 
+/**
+ * Six-decimal USD rounding matching the CLI's cost math
+ * (internal/chat/model_catalog.go:173-174: `math.Round(cost*1e6) / 1e6`,
+ * round-half-away-from-zero for the positive estimates used here).
+ * Applied BEFORE display formatting so a $0.0000495 estimate renders as
+ * $0.0001 like the CLI instead of collapsing to $0.0000.
+ */
+export function roundCostUsdSixDecimals(valueUsd: number): number {
+  if (!Number.isFinite(valueUsd)) {
+    return 0;
+  }
+  return Math.round(Math.max(0, valueUsd) * 1e6) / 1e6;
+}
+
 export interface CacheMetering {
   readonly hitRatio: number | null;
   readonly savingsUsd: number | null;
@@ -223,8 +237,9 @@ export function computeCacheMetering(
   }
   const safeInput = Math.max(0, inputTokens);
   const hitRatio = safeInput > 0 ? Math.min(1, cachedTokens / safeInput) : null;
-  const savingsUsd = (cachedTokens * (pricing.inputCostPerM - pricing.cachedInputCostPerM)) / 1_000_000;
-  return { hitRatio, savingsUsd: Math.max(0, savingsUsd) };
+  const savingsUsd =
+    (cachedTokens * (pricing.inputCostPerM - pricing.cachedInputCostPerM)) / 1_000_000;
+  return { hitRatio, savingsUsd: roundCostUsdSixDecimals(savingsUsd) };
 }
 
 export interface MeteringSnapshot {
@@ -282,7 +297,9 @@ export function computeMeteringSnapshot(input: MeteringInput): MeteringSnapshot 
   const costUsd =
     pricing === undefined
       ? null
-      : (inputTokens * pricing.inputCostPerM + outputTokens * pricing.outputCostPerM) / 1_000_000;
+      : roundCostUsdSixDecimals(
+          (inputTokens * pricing.inputCostPerM + outputTokens * pricing.outputCostPerM) / 1_000_000
+        );
   const costText = costUsd === null ? "n/a" : formatCostUsd(costUsd);
 
   const cache = computeCacheMetering(input.cachedTokens ?? null, inputTokens, pricing);

@@ -93,8 +93,12 @@ import {
   probeLocalEndpoint,
   type LocalProbeTarget,
 } from "./telemetry/localRuntimeHud.ts";
-import { classifyFrontierDeferral, isDeferralRecoveryStopReason } from "./telemetry/frontierDeferral.ts";
 import {
+  classifyProviderFailure,
+  isDeferralRecoveryStopReason,
+  readSecondaryQuotaState,
+  withSecondaryQuotaState,
+} from "./telemetry/frontierDeferral.ts";import {
   resolveVscodeApi,
   type Disposable,
   type ExtensionContext,
@@ -1423,8 +1427,9 @@ export async function activate(
       if (result.stopReason === "cancelled" || turn.cancelled) {
         chatViewProvider.postMilestone("Turn cancelled.");
       } else if (isDeferralRecoveryStopReason(result.stopReason)) {
-        // A successful turn is the recovery signal for the deferral badge.
+        // A successful turn is the recovery signal for both badges.
         statusBar.updateDeferral({ active: false });
+        statusBar.updateProviderFailure({ active: false });
         chatViewProvider.postMilestone("Turn complete.");
       } else {
         chatViewProvider.postMilestone(`Turn ended (${result.stopReason}).`);
@@ -1439,14 +1444,36 @@ export async function activate(
         }
       } else {
         const detail = err instanceof Error ? err.message : String(err);
-        const deferralState = classifyFrontierDeferral(detail);
-        if (deferralState.active && !disposed) {
-          // Display of the CLI's circuit breaker: provider failures (incl.
-          // HTTP 429 quota exhaustion) arrive as generic -32000 errors.
-          statusBar.updateDeferral(deferralState);
-          const notice = deferralState.notice ?? "Frontier provider failure; fallback active.";
-          chatViewProvider.postMilestone(notice);
-          chatViewProvider.appendMessage("system", notice);
+        const failure = classifyProviderFailure(detail);
+        if (failure.kind !== "other" && !disposed) {
+          // Quota check happens on failure events ONLY (never on a timer):
+          // the ACP error carries no quota signal, so the deferral-specific
+          // badge requires the CLI's scratch/quota_state.json lockout.
+          const quota =
+            failure.kind === "generic_failure"
+              ? await readSecondaryQuotaState(resolveWorkspaceRoot()).catch(() => null)
+              : null;
+          const resolved = withSecondaryQuotaState(failure, quota);
+          const notice =
+            resolved.kind === "quota_deferred" || resolved.kind === "generic_failure"
+              ? resolved.notice
+              : undefined;
+          statusBar.updateProviderFailure(
+            resolved.kind === "quota_deferred"
+              ? { active: false }
+              : resolved.kind === "generic_failure"
+                ? { active: true, notice: resolved.notice }
+                : { active: false }
+          );
+          statusBar.updateDeferral(
+            resolved.kind === "quota_deferred"
+              ? { active: true, notice: resolved.notice }
+              : { active: false }
+          );
+          if (notice && !disposed) {
+            chatViewProvider.postMilestone(notice);
+            chatViewProvider.appendMessage("system", notice);
+          }
         } else {
           const notice = `Koality Harness prompt failed: ${detail}`;
           chatViewProvider.postMilestone(notice);

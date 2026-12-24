@@ -15,6 +15,7 @@ import {
   parseReasoningSlashValue,
   resolveContextWindow,
   resolveModelPricing,
+  roundCostUsdSixDecimals,
   THINKING_USAGE,
   EFFORT_USAGE,
 } from "../extensions/koality-assured-core/src/telemetry/modelCatalog.ts";
@@ -26,9 +27,14 @@ import {
   probeLocalEndpoint,
 } from "../extensions/koality-assured-core/src/telemetry/localRuntimeHud.ts";
 import {
-  classifyFrontierDeferral,
-  FRONTIER_FALLBACK_MODEL_LABEL,
+  classifyProviderFailure,
   isDeferralRecoveryStopReason,
+  parseSecondaryQuotaState,
+  readSecondaryQuotaState,
+  resolveQuotaStatePath,
+  withSecondaryQuotaState,
+  MAX_QUOTA_STATE_BYTES,
+  FRONTIER_FALLBACK_MODEL_LABEL,
 } from "../extensions/koality-assured-core/src/telemetry/frontierDeferral.ts";
 import {
   StatusBarAlignment,
@@ -380,6 +386,29 @@ test("cache metering computes hit ratio and dollar savings from cached vs input 
   assert.equal(computeCacheMetering(12_000, 10_000, sonnet).hitRatio, 1);
 });
 
+test("cost math rounds to six decimals like the CLI before display formatting", () => {
+  // Raw $0.0000495: the CLI's math.Round(cost*1e6)/1e6 (model_catalog.go:173-174)
+  // lifts it to $0.00005, which formats as $0.0001; raw toFixed(4) collapsed
+  // to $0.0000.
+  const crafted = { contextWindow: 128_000, inputCostPerM: 49.5, outputCostPerM: 0, cachedInputCostPerM: 0 };
+  const cache = computeCacheMetering(1, 1, crafted);
+  assert.ok(Math.abs(cache.savingsUsd - 0.00005) < 1e-12);
+  assert.equal(formatCostUsd(cache.savingsUsd), "$0.0001");
+
+  // Boundary suite straddling the 4th decimal after 6-decimal rounding.
+  const cases = [
+    [0.0000495, "$0.0001"],
+    [0.00004949, "$0.0000"],
+    [0.00005, "$0.0001"],
+    [0.00015, "$0.0001"],
+    [0.000249499, "$0.0002"],
+    [0.0002495, "$0.0003"],
+  ];
+  for (const [raw, expected] of cases) {
+    assert.equal(formatCostUsd(roundCostUsdSixDecimals(raw)), expected, `raw ${raw}`);
+  }
+});
+
 test("metering snapshot renders known-model cost and n/a for unknown models", () => {
   const known = computeMeteringSnapshot({
     provider: "anthropic",
@@ -528,6 +557,9 @@ test("loopback guard refuses non-loopback probe targets without any network call
   assert.equal(isLoopbackHttpUrl("http://127.0.0.1:11434/v1/models"), true);
   assert.equal(isLoopbackHttpUrl("http://localhost:8080/v1/models"), true);
   assert.equal(isLoopbackHttpUrl("http://[::1]:11434/v1/models"), true);
+  // The whole 127.0.0.0/8 block counts as loopback.
+  assert.equal(isLoopbackHttpUrl("http://127.64.2.9:8080/v1/models"), true);
+  assert.equal(isLoopbackHttpUrl("http://128.0.0.1:8080/v1/models"), false);
   assert.equal(isLoopbackHttpUrl("https://example.com/v1/models"), false);
   assert.equal(isLoopbackHttpUrl("http://192.168.1.10:11434/v1/models"), false);
   assert.equal(isLoopbackHttpUrl("not a url"), false);
@@ -543,6 +575,29 @@ test("loopback guard refuses non-loopback probe targets without any network call
   assert.equal(fetchCalls, 0);
   assert.equal(result.status, "offline");
   assert.match(result.errorSummary ?? "", /non-loopback/);
+});
+
+test("probes refuse redirects without following them off loopback", async () => {
+  const requests = [];
+  const fetchImpl = async (url, init) => {
+    requests.push({ url, redirect: init?.redirect });
+    if (url === "http://127.0.0.1:11434/v1/models") {
+      // Loopback endpoint redirecting off-box.
+      return { ok: false, status: 302, headers: { get: () => "http://10.0.0.9:9/v1/models" } };
+    }
+    throw new Error("non-loopback request must never be sent");
+  };
+  const result = await probeLocalEndpoint(fetchImpl, {
+    target: { label: "Ollama", url: "http://127.0.0.1:11434/v1/models" },
+  });
+  assert.equal(result.status, "offline");
+  assert.match(result.errorSummary ?? "", /redirect refused/);
+  assert.deepEqual(result.models, []);
+  // Only the initial loopback request happened; the redirect target was
+  // never fetched, and the request pinned redirect: "manual".
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "http://127.0.0.1:11434/v1/models");
+  assert.equal(requests[0].redirect, "manual");
 });
 
 test("probeLocalEndpoint parses dual-shape model payloads with a bounded list", async () => {
@@ -670,24 +725,114 @@ test("HUD degrades honestly when the harness CLI is unavailable", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Frontier deferral display
+// Provider failure vs deferral classification (honest, quota-gated)
 // ---------------------------------------------------------------------------
 
-test("provider failures map to the deferral badge with the CLI fallback target", () => {
-  const state = classifyFrontierDeferral(
-    "Koality Harness prompt failed: ACP RPC error -32000: provider request failed"
-  );
-  assert.equal(state.active, true);
-  assert.match(state.notice ?? "", new RegExp(FALLBACK_PATTERN));
-  assert.match(state.notice ?? "", /harness deferral/);
+test("generic provider failures never claim deferral or a fallback target", () => {
+  // Over ACP, 401/500-shaped failures look identical to a 429: the CLI
+  // collapses every ProviderError to -32000 "provider request failed"
+  // (acp.go:414-419). The classification must therefore stay generic.
+  for (const detail of [
+    "Koality Harness prompt failed: ACP RPC error -32000: provider request failed",
+  ]) {
+    const state = classifyProviderFailure(detail);
+    assert.equal(state.kind, "generic_failure");
+    assert.match(state.notice ?? "", /no deferral or fallback claim is made/);
+    assert.doesNotMatch(state.notice ?? "", new RegExp(FALLBACK_PATTERN));
+    assert.doesNotMatch(state.notice ?? "", /circuit breaker fallback/i);
+    assert.doesNotMatch(state.notice ?? "", /429/);
+  }
 
-  assert.deepEqual(classifyFrontierDeferral("Koality Harness ACP unavailable: spawn failed"), {
-    active: false,
+  assert.deepEqual(classifyProviderFailure("Koality Harness ACP unavailable: spawn failed"), {
+    kind: "other",
   });
 
   assert.equal(isDeferralRecoveryStopReason("end_turn"), true);
   assert.equal(isDeferralRecoveryStopReason("cancelled"), false);
   assert.equal(isDeferralRecoveryStopReason("max_tokens"), false);
+});
+
+test("only the CLI quota state file upgrades a failure to the deferral badge", () => {
+  const generic = classifyProviderFailure(
+    "Koality Harness prompt failed: ACP RPC error -32000: provider request failed"
+  );
+  // No quota signal / not exhausted: stays generic.
+  assert.equal(withSecondaryQuotaState(generic, null).kind, "generic_failure");
+  assert.equal(
+    withSecondaryQuotaState(generic, { exhausted: false, remainingSec: 0 }).kind,
+    "generic_failure"
+  );
+
+  // Quota-confirmed lockout: deferral badge with the CLI fallback target.
+  const deferred = withSecondaryQuotaState(generic, { exhausted: true, remainingSec: 600 });
+  assert.equal(deferred.kind, "quota_deferred");
+  assert.match(deferred.notice ?? "", new RegExp(FALLBACK_PATTERN));
+  assert.match(deferred.notice ?? "", /resets in 10m/);
+  assert.match(deferred.notice ?? "", /scratch\/quota_state\.json/);
+  assert.match(deferred.notice ?? "", /harness deferral/);
+  // The generic badge is not shown alongside the deferral badge.
+  assert.doesNotMatch(deferred.notice ?? "", /no deferral or fallback claim/);
+
+  // Non-provider failures never upgrade.
+  assert.equal(withSecondaryQuotaState({ kind: "other" }, { exhausted: true, remainingSec: 600 }).kind, "other");
+});
+
+test("quota state parsing mirrors the CLI checkSecondaryAvailability semantics", () => {
+  const now = 1_000;
+  assert.deepEqual(
+    parseSecondaryQuotaState(JSON.stringify({ exhausted: true, reset_at: 1_300 }), now),
+    { exhausted: true, remainingSec: 300 }
+  );
+  // Elapsed lockout reads as available (the CLI clears it lazily).
+  assert.deepEqual(
+    parseSecondaryQuotaState(JSON.stringify({ exhausted: true, reset_at: 900 }), now),
+    { exhausted: false, remainingSec: 0 }
+  );
+  assert.deepEqual(parseSecondaryQuotaState(JSON.stringify({ exhausted: false }), now), {
+    exhausted: false,
+    remainingSec: 0,
+  });
+  assert.deepEqual(parseSecondaryQuotaState(JSON.stringify({ exhausted: true }), now), {
+    exhausted: false,
+    remainingSec: 0,
+  });
+  assert.equal(parseSecondaryQuotaState("garbage", now), null);
+  assert.equal(parseSecondaryQuotaState("x".repeat(MAX_QUOTA_STATE_BYTES + 1), now), null);
+});
+
+test("quota state path is contained in the workspace root", () => {
+  const root = path.resolve("some-root");
+  const quotaPath = resolveQuotaStatePath("some-root");
+  assert.ok(quotaPath);
+  assert.equal(quotaPath, path.join(root, "scratch", "quota_state.json"));
+  assert.equal(path.relative(root, quotaPath).startsWith(".."), false);
+  assert.equal(resolveQuotaStatePath("  "), undefined);
+});
+
+test("quota state read degrades to null without the file and finds active lockouts", async () => {
+  const root = path.resolve("quota-root");
+  const quotaPath = path.join(root, "scratch", "quota_state.json");
+  const nowSec = 5_000;
+  const files = new Map([
+    [quotaPath, JSON.stringify({ exhausted: true, reset_at: nowSec + 600 })],
+  ]);
+  const quota = await readSecondaryQuotaState(root, {
+    nowSec,
+    readFileImpl: async (filePath) => {
+      if (!files.has(filePath)) {
+        throw new Error("ENOENT");
+      }
+      return files.get(filePath);
+    },
+  });
+  assert.deepEqual(quota, { exhausted: true, remainingSec: 600 });
+
+  const missing = await readSecondaryQuotaState(root, {
+    readFileImpl: async () => {
+      throw new Error("ENOENT");
+    },
+  });
+  assert.equal(missing, null);
 });
 
 // ---------------------------------------------------------------------------
@@ -787,22 +932,92 @@ test("chat control row updates reasoning state, persists it, and changes the ses
   );
 });
 
-test("mock 429 surfaces the deferral badge and transparent fallback notice, then recovery clears it", async (t) => {
+test("generic provider failure (mock 429-shaped -32000) shows the generic badge only, then recovery clears it", async (t) => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const os = await import("node:os");
+  // Clean workspace root so the CLI quota state file cannot leak state in.
+  const workspaceRoot = mkdtempSync(path.join(os.tmpdir(), "koality-failure-"));
   const mock = createMockVscode();
   t.after(async () => {
     await deactivate();
+    rmSync(workspaceRoot, { recursive: true, force: true });
   });
 
   const ext = await activate(mock.context, mock.api, {
     enableSessionSync: false,
+    enableSpokeDiscovery: false,
     acpBinaryPath: process.execPath,
     acpBinaryArgs: [mockAgentPath],
+    workspaceRoot,
   });
   const webview = attachMockWebview(ext.chatViewProvider);
   const deferralItem = mock.statusBarItems.find((item) => item.name === "Koality Frontier Deferral");
+  const failureItem = mock.statusBarItems.find((item) => item.name === "Koality Provider Failure");
   assert.ok(deferralItem);
+  assert.ok(failureItem);
   assert.equal(deferralItem.visible, false);
+  assert.equal(failureItem.visible, false);
 
+  // The mock -32000 is indistinguishable from a 401/500 (acp.go:414-419), so
+  // it must activate the GENERIC badge: no fallback claim, no breaker claim.
+  webview.sendFromWebview({ type: "prompt", text: "[429] quota please" });
+  await webview.waitForMessage(
+    (msg) => msg.type === "milestone" && (msg.text ?? "").includes("no deferral or fallback claim")
+  );
+
+  assert.equal(failureItem.visible, true);
+  assert.match(failureItem.tooltip ?? "", /provider request failed upstream/i);
+  assert.doesNotMatch(failureItem.tooltip ?? "", new RegExp(FALLBACK_PATTERN));
+  assert.equal(deferralItem.visible, false);
+  assert.equal(deferralItem.tooltip ?? "", "");
+  const systemNotice = ext.chatViewProvider
+    .getMessages()
+    .find((msg) => msg.role === "system" && (msg.content ?? "").includes("no deferral or fallback claim"));
+  assert.ok(systemNotice);
+  assert.doesNotMatch(systemNotice.content, new RegExp(FALLBACK_PATTERN));
+
+  // Recovery: the next successful end_turn clears both badges.
+  webview.sendFromWebview({ type: "prompt", text: "recover now" });
+  await webview.waitForMessage(
+    (msg) => msg.type === "streamChunk" && msg.chunk.includes("echo:recover now")
+  );
+  await webview.waitForNewMessage((msg) => msg.type === "milestone" && msg.text === "Turn complete.");
+  assert.equal(failureItem.visible, false);
+  assert.equal(deferralItem.visible, false);
+});
+
+test("quota-state-confirmed 429 activates the deferral badge naming the CLI fallback target", async (t) => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+  const os = await import("node:os");
+  const workspaceRoot = mkdtempSync(path.join(os.tmpdir(), "koality-quota-"));
+  mkdirSync(path.join(workspaceRoot, "scratch"), { recursive: true });
+  const resetAt = Math.floor(Date.now() / 1000) + 600;
+  writeFileSync(
+    path.join(workspaceRoot, "scratch", "quota_state.json"),
+    JSON.stringify({ exhausted: true, provider: "claude", reset_at: resetAt, reset_seconds: 600 }),
+    "utf8"
+  );
+  const mock = createMockVscode();
+  t.after(async () => {
+    await deactivate();
+    rmSync(workspaceRoot, { recursive: true, force: true });
+  });
+
+  const ext = await activate(mock.context, mock.api, {
+    enableSessionSync: false,
+    enableSpokeDiscovery: false,
+    acpBinaryPath: process.execPath,
+    acpBinaryArgs: [mockAgentPath],
+    workspaceRoot,
+  });
+  const webview = attachMockWebview(ext.chatViewProvider);
+  const deferralItem = mock.statusBarItems.find((item) => item.name === "Koality Frontier Deferral");
+  const failureItem = mock.statusBarItems.find((item) => item.name === "Koality Provider Failure");
+  assert.ok(deferralItem);
+  assert.ok(failureItem);
+
+  // Failure event only: the CLI's quota state file confirms the lockout, so
+  // the deferral badge with the CLI fallback target is the honest surface.
   webview.sendFromWebview({ type: "prompt", text: "[429] quota please" });
   await webview.waitForMessage(
     (msg) => msg.type === "milestone" && (msg.text ?? "").includes(FRONTIER_FALLBACK_MODEL_LABEL)
@@ -810,10 +1025,12 @@ test("mock 429 surfaces the deferral badge and transparent fallback notice, then
 
   assert.equal(deferralItem.visible, true);
   assert.match(deferralItem.tooltip ?? "", new RegExp(FALLBACK_PATTERN));
-  assert.match(deferralItem.tooltip ?? "", /HTTP 429/);
+  assert.match(deferralItem.tooltip ?? "", /resets in 10m/);
+  assert.match(deferralItem.tooltip ?? "", /scratch\/quota_state\.json/);
+  assert.equal(failureItem.visible, false);
   const systemNotice = ext.chatViewProvider
     .getMessages()
-    .find((msg) => msg.role === "system" && msg.content.includes(FRONTIER_FALLBACK_MODEL_LABEL));
+    .find((msg) => msg.role === "system" && (msg.content ?? "").includes(FRONTIER_FALLBACK_MODEL_LABEL));
   assert.ok(systemNotice);
 
   // Recovery: the next successful end_turn clears the badge.

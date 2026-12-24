@@ -35,7 +35,26 @@ export const MAX_LOCAL_PROBE_BODY_CHARS = 262_144;
 export const MAX_LOCAL_MODELS = 64;
 export const MAX_HUD_CHARS = 4_096;
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const LOOPBACK_HOSTS = new Set(["localhost", "::1", "[::1]"]);
+
+/** True for 127.0.0.0/8 IPv4 hostnames. */
+function isLoopbackIpv4(hostname: string): boolean {
+  const parts = hostname.split(".");
+  if (parts.length !== 4 || parts[0] !== "127") {
+    return false;
+  }
+  return parts.slice(1).every((part) => {
+    if (!/^\d{1,3}$/.test(part)) {
+      return false;
+    }
+    const value = Number(part);
+    return value >= 0 && value <= 255;
+  });
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname) || isLoopbackIpv4(hostname);
+}
 
 export function isLoopbackHttpUrl(rawUrl: string): boolean {
   try {
@@ -43,7 +62,7 @@ export function isLoopbackHttpUrl(rawUrl: string): boolean {
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return false;
     }
-    return LOOPBACK_HOSTS.has(parsed.hostname);
+    return isLoopbackHostname(parsed.hostname);
   } catch {
     return false;
   }
@@ -102,12 +121,21 @@ export function parseLocalModelsPayload(text: string): LocalModelsParseResult {
   return { models, truncated };
 }
 
-export type LocalFetch = (url: string, init?: { signal?: AbortSignal }) => Promise<Response>;
+export type LocalFetch = (
+  url: string,
+  init?: { signal?: AbortSignal; redirect?: "manual" }
+) => Promise<Response>;
 
 /**
  * Probes a single loopback endpoint. Bounded by `timeoutMs` (default 2s) via
  * a raced timer, so stub fetch implementations without AbortSignal support
  * are still bounded.
+ *
+ * Redirect policy: requests are issued with `redirect: "manual"` and ANY
+ * redirect response is refused without following it (a loopback endpoint
+ * redirecting to a non-loopback address must never be followed); the final
+ * request URL is also validated loopback (127.0.0.0/8, ::1, localhost)
+ * before sending.
  */
 export async function probeLocalEndpoint(
   fetchImpl: LocalFetch,
@@ -134,7 +162,7 @@ export async function probeLocalEndpoint(
   timer.unref?.();
   try {
     const response = await Promise.race([
-      fetchImpl(target.url, { signal: controller.signal }),
+      fetchImpl(target.url, { signal: controller.signal, redirect: "manual" }),
       new Promise<never>((_, reject) => {
         const raceTimer = setTimeout(() => {
           const err = new Error("timeout");
@@ -144,6 +172,22 @@ export async function probeLocalEndpoint(
         raceTimer.unref?.();
       }),
     ]);
+    const responseLike = response as { redirected?: boolean; type?: string };
+    const isRedirect =
+      (response.status >= 300 && response.status < 400) ||
+      responseLike.redirected === true ||
+      responseLike.type === "opaqueredirect";
+    if (isRedirect) {
+      // Never follow: the redirect target could leave the loopback.
+      return {
+        label: target.label,
+        url: target.url,
+        status: "offline",
+        models: [],
+        modelsTruncated: false,
+        errorSummary: "redirect refused (loopback-only probing)",
+      };
+    }
     if (!response.ok) {
       return {
         label: target.label,

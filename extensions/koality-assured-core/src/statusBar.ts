@@ -5,7 +5,11 @@ import {
   type VscodeApi,
 } from "./vscodeApi.ts";
 import type { MeteringSnapshot } from "./telemetry/modelCatalog.ts";
-import type { FrontierDeferralState } from "./telemetry/frontierDeferral.ts";
+import {
+  GENERIC_PROVIDER_FAILURE_NOTICE,
+  type FrontierDeferralState,
+  type ProviderFailureBadgeState,
+} from "./telemetry/frontierDeferral.ts";
 
 export type AgentStartupMode = "agent" | "editor";
 
@@ -41,6 +45,7 @@ export class HarnessStatusBarController implements Disposable {
   readonly contextItem: StatusBarItem;
   readonly cacheItem: StatusBarItem;
   readonly deferralItem: StatusBarItem;
+  readonly failureItem: StatusBarItem;
 
   private readonly vscode: VscodeApi;
   private disposed = false;
@@ -91,6 +96,13 @@ export class HarnessStatusBarController implements Disposable {
     this.deferralItem.name = "Koality Frontier Deferral";
     this.deferralItem.text = "$(zap) Frontier fallback";
     this.updateDeferral({ active: false });
+
+    // Generic provider-failure badge (no deferral/fallback claim; the ACP
+    // error carries no quota signal).
+    this.failureItem = vscode.window.createStatusBarItem(right, 97);
+    this.failureItem.name = "Koality Provider Failure";
+    this.failureItem.text = "$(warning) Provider failure";
+    this.updateProviderFailure({ active: false });
   }
 
   updateAgentMode(mode: AgentStartupMode): void {
@@ -170,9 +182,10 @@ export class HarnessStatusBarController implements Disposable {
   }
 
   /**
-   * Frontier deferral badge: a display of the harness CLI's circuit breaker.
-   * Active shows the fallback badge with the transparent notice; recovery
-   * clears it.
+   * Frontier deferral badge: a display of the harness CLI's circuit breaker,
+   * activated ONLY from a quota-specific source of truth (the CLI's
+   * scratch/quota_state.json lockout). Active shows the fallback badge with
+   * the transparent notice; recovery clears it.
    */
   updateDeferral(state: FrontierDeferralState): void {
     if (state.active) {
@@ -181,6 +194,20 @@ export class HarnessStatusBarController implements Disposable {
     } else {
       this.deferralItem.tooltip = undefined;
       this.deferralItem.hide();
+    }
+  }
+
+  /**
+   * Generic provider-failure badge for ACP -32000 errors, which carry no
+   * quota signal: no fallback or breaker claim is made.
+   */
+  updateProviderFailure(state: ProviderFailureBadgeState): void {
+    if (state.active) {
+      this.failureItem.tooltip = state.notice ?? GENERIC_PROVIDER_FAILURE_NOTICE;
+      this.failureItem.show();
+    } else {
+      this.failureItem.tooltip = undefined;
+      this.failureItem.hide();
     }
   }
 
@@ -199,5 +226,6 @@ export class HarnessStatusBarController implements Disposable {
     this.contextItem.dispose();
     this.cacheItem.dispose();
     this.deferralItem.dispose();
+    this.failureItem.dispose();
   }
 }
