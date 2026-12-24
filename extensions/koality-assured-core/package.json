@@ -20,11 +20,12 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Koality Harness ACP execution, state database overrides, and automated permission policies are restricted in untrusted workspaces.",
+      "description": "Koality Harness ACP execution, state database overrides, automated permission policies, and vault credential operations are restricted in untrusted workspaces.",
       "restrictedConfigurations": [
         "koality.harnessBinaryPath",
         "koality.stateDbPath",
-        "koality.permissionMode"
+        "koality.permissionMode",
+        "koality.vaultInjectionMode"
       ]
     }
   },
@@ -54,6 +55,11 @@
           "id": "koality.worktreeView",
           "type": "tree",
           "name": "Worktrees & Claims"
+        },
+        {
+          "id": "koality.vaultView",
+          "type": "tree",
+          "name": "Secrets & Credentials"
         }
       ]
     },
@@ -93,6 +99,14 @@
       {
         "command": "koality.closeSession",
         "title": "Koality: Close Active Session"
+      },
+      {
+        "command": "koality.vaultRefresh",
+        "title": "Koality: Refresh Vault Credential Status"
+      },
+      {
+        "command": "koality.vaultSignIn",
+        "title": "Koality: Sign In to Provider Vault"
       }
     ],
     "configuration": {
@@ -137,6 +151,18 @@
           ],
           "default": "agent",
           "description": "Workbench surface emphasized on activation: \"agent\" reveals the Koality Harness view and focuses Agent Chat, \"editor\" keeps the default editor layout."
+        },
+        "koality.vaultInjectionMode": {
+          "type": "string",
+          "enum": [
+            "off",
+            "in-memory",
+            "cli-exec"
+          ],
+          "default": "in-memory",
+          "scope": "application",
+          "restricted": true,
+          "description": "How provider credentials reach child processes: \"in-memory\" merges vault-held tokens into the scrubbed child environment, \"cli-exec\" delegates injection to the harness CLI exec wrapper, \"off\" disables injection."
         }
       }
     }

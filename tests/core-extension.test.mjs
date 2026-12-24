@@ -205,6 +205,7 @@ test("koality-assured-core package.json manifest matches requirements", () => {
       { id: "koality.chatView", type: "webview" },
       { id: "koality.spokeHubView", type: "tree" },
       { id: "koality.worktreeView", type: "tree" },
+      { id: "koality.vaultView", type: "tree" },
     ]
   );
 
@@ -221,6 +222,8 @@ test("koality-assured-core package.json manifest matches requirements", () => {
       "koality.switchSession",
       "koality.newSession",
       "koality.closeSession",
+      "koality.vaultRefresh",
+      "koality.vaultSignIn",
     ]
   );
 
@@ -236,12 +239,23 @@ test("koality-assured-core package.json manifest matches requirements", () => {
   assert.equal(configProps["koality.permissionMode"]?.default, "ask");
   assert.equal(configProps["koality.permissionMode"]?.scope, "application");
   assert.equal(configProps["koality.permissionMode"]?.restricted, true);
+  assert.deepEqual(configProps["koality.startupMode"]?.enum, ["agent", "editor"]);
+  assert.equal(configProps["koality.startupMode"]?.default, "agent");
+  assert.deepEqual(configProps["koality.vaultInjectionMode"]?.enum, [
+    "off",
+    "in-memory",
+    "cli-exec",
+  ]);
+  assert.equal(configProps["koality.vaultInjectionMode"]?.default, "in-memory");
+  assert.equal(configProps["koality.vaultInjectionMode"]?.scope, "application");
+  assert.equal(configProps["koality.vaultInjectionMode"]?.restricted, true);
 
   assert.equal(manifest.capabilities?.untrustedWorkspaces?.supported, "limited");
   assert.deepEqual(manifest.capabilities?.untrustedWorkspaces?.restrictedConfigurations, [
     "koality.harnessBinaryPath",
     "koality.stateDbPath",
     "koality.permissionMode",
+    "koality.vaultInjectionMode",
   ]);
 
   const lower = rawText.toLowerCase();

@@ -114,6 +114,15 @@ export interface ExtensionContext {
   readonly globalStorageUri?: unknown;
 }
 
+export interface UriLike {
+  readonly scheme: string;
+  readonly authority?: string;
+  readonly path?: string;
+  readonly query?: string;
+  readonly fragment?: string;
+  toString(): string;
+}
+
 export interface ConfigurationChangeEvent {
   affectsConfiguration(section: string, scope?: unknown): boolean;
 }
@@ -182,6 +191,15 @@ export interface VscodeApi {
   ) => TreeItem;
   readonly TreeItemCollapsibleState?: typeof TreeItemCollapsibleState;
   readonly StatusBarAlignment?: typeof StatusBarAlignment;
+  readonly Uri?: {
+    readonly parse: (value: string) => UriLike;
+    readonly file: (path: string) => UriLike;
+  };
+  readonly env?: {
+    readonly appName?: string;
+    readonly uriScheme?: string;
+    readonly openExternal?: (uri: UriLike) => Promise<boolean> | boolean;
+  };
 }
 
 /**

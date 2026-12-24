@@ -16,6 +16,20 @@ import type { SpokeSyncResult, WorktreeDiscoveryResult } from "./spokes/spokeTyp
 import { WorktreeDiscoveryService } from "./spokes/worktreeDiscoveryService.ts";
 import { HarnessStatusBarController } from "./statusBar.ts";
 import type { AgentStartupMode } from "./statusBar.ts";
+import { AuthStatusService } from "./vault/authStatusService.ts";
+import { HarnessCliRunner } from "./vault/cliRunner.ts";
+import { VaultLoginService } from "./vault/vaultLoginService.ts";
+import {
+  createCliCompletionDelegate,
+} from "./vault/vaultLoginService.ts";
+import type { VaultLoginResult } from "./vault/vaultLoginService.ts";
+import {
+  planVaultExecSpawn,
+  VaultProxyService,
+} from "./vault/vaultProxyService.ts";
+import type {
+  VaultAuthStatusSnapshot,
+} from "./vault/authStatusService.ts";
 import { CompactionService } from "./sync/compactionService.ts";
 import {
   resolveStateDbPath,
@@ -32,6 +46,7 @@ import {
   type ChatMessage,
 } from "./views/chatViewProvider.ts";
 import { SpokeHubViewProvider, type SpokeEntry } from "./views/spokeHubViewProvider.ts";
+import { VaultViewProvider } from "./views/vaultViewProvider.ts";
 import { WorktreeViewProvider } from "./views/worktreeViewProvider.ts";
 import {
   resolveVscodeApi,
@@ -49,6 +64,7 @@ const DEFAULT_CANCEL_GRACE_TIMEOUT_MS = 2_000;
 const MAX_CONCURRENT_INTERACTIVE_PROMPTS = 4;
 const VALID_PERMISSION_MODES = new Set(["ask", "auto-edit", "yolo"]);
 const VALID_STARTUP_MODES = new Set(["agent", "editor"]);
+const VALID_VAULT_INJECTION_MODES = new Set(["off", "in-memory", "cli-exec"]);
 const WORKBENCH_HARNESS_VIEW_COMMAND = "workbench.view.extension.koality-harness";
 const CHAT_VIEW_FOCUS_COMMAND = "koality.chatView.focus";
 const TURN_STREAM_TRUNCATION_NOTICE = "\n...[stream output truncated]";
@@ -76,6 +92,8 @@ export interface ActivatedExtension {
   readonly chatViewProvider: ChatViewProvider;
   readonly spokeHubViewProvider: SpokeHubViewProvider;
   readonly worktreeViewProvider: WorktreeViewProvider;
+  readonly vaultViewProvider: VaultViewProvider;
+  readonly vaultProxy: VaultProxyService;
   readonly sessionSync: SessionStoreSyncService;
   readonly compactionService: CompactionService;
   readonly spokeManager: SpokeManagerService;
@@ -309,6 +327,7 @@ export async function activate(
     readonly defaultModel: string | undefined;
     readonly permissionMode: string;
     readonly startupMode: AgentStartupMode;
+    readonly vaultInjectionMode: string;
   } => {
     const trusted = isWorkspaceTrusted();
     const koalityConfig = vscode.workspace?.getConfiguration("koality");
@@ -334,6 +353,12 @@ export async function activate(
     const startupMode: AgentStartupMode = VALID_STARTUP_MODES.has(rawStartupMode)
       ? (rawStartupMode as AgentStartupMode)
       : "agent";
+    const rawVaultInjectionMode =
+      readTrustedApplicationConfigString(koalityConfig, "vaultInjectionMode", trusted) ??
+      "in-memory";
+    const vaultInjectionMode = VALID_VAULT_INJECTION_MODES.has(rawVaultInjectionMode)
+      ? rawVaultInjectionMode
+      : "in-memory";
 
     let permissionMode = "ask";
     if (trusted) {
@@ -357,6 +382,7 @@ export async function activate(
       defaultModel,
       permissionMode,
       startupMode,
+      vaultInjectionMode,
     };
   };
 
@@ -365,6 +391,7 @@ export async function activate(
   let currentAcpBinary = initialConfig.acpBinary;
   let currentDefaultModel = initialConfig.defaultModel;
   let currentPermissionMode = initialConfig.permissionMode;
+  let currentVaultInjectionMode = initialConfig.vaultInjectionMode;
 
   const statusBar = trackDisposable(context, new HarnessStatusBarController(vscode));
   statusBar.updateContextUsage(0, contextLimitTokens);
@@ -372,6 +399,12 @@ export async function activate(
 
   const spokeHubViewProvider = trackDisposable(context, new SpokeHubViewProvider(vscode));
   const worktreeViewProvider = trackDisposable(context, new WorktreeViewProvider(vscode));
+  const vaultViewProvider = trackDisposable(
+    context,
+    new VaultViewProvider(vscode, {
+      loadStatus: async () => authStatusService.getStatus(isWorkspaceTrusted()),
+    })
+  );
 
   const sessionSync = trackDisposable(
     context,
@@ -387,19 +420,51 @@ export async function activate(
     normalizeNonEmptyString(vscode.workspace?.workspaceFolders?.[0]?.uri.fsPath) ??
     resolvedAcpCwd;
 
+  const vaultProxy = new VaultProxyService();
+  const buildVaultCliRunner = (binaryPath: string): HarnessCliRunner =>
+    new HarnessCliRunner({
+      binaryPath: normalizeNonEmptyString(options.spokeBinaryPath) ?? binaryPath,
+      argsPrefix: options.spokeCliArgsPrefix,
+      cwd: resolveWorkspaceRoot(),
+      env: options.spokeCliEnv,
+    });
+  let vaultCliRunner = buildVaultCliRunner(currentAcpBinary);
+  const authStatusService = new AuthStatusService({ cli: () => vaultCliRunner });
+  const openExternalUrl = async (url: string): Promise<void> => {
+    const envApi = vscode.env;
+    const uriFactory = vscode.Uri;
+    if (!envApi?.openExternal || !uriFactory?.parse) {
+      throw new Error(
+        "Browser launch is unavailable in this environment; complete 'harness auth login <provider>' in a terminal instead."
+      );
+    }
+    await envApi.openExternal(uriFactory.parse(url));
+  };
+  const vaultLoginService = new VaultLoginService({
+    openExternal: openExternalUrl,
+    completionDelegate: createCliCompletionDelegate({ cli: () => vaultCliRunner }),
+    precheck: () => {
+      vaultCliRunner.resolveBinaryPath();
+    },
+    redact: (text: string) => vaultProxy.redact(text),
+    onEvent: (message: string) => {
+      chatViewProvider.postMilestone(vaultProxy.redact(message));
+    },
+  });
+
   const buildSpokeManager = (binaryPath: string): SpokeManagerService =>
     new SpokeManagerService({
       binaryPath: normalizeNonEmptyString(options.spokeBinaryPath) ?? binaryPath,
       argsPrefix: options.spokeCliArgsPrefix,
       cwd: resolveWorkspaceRoot(),
-      env: options.spokeCliEnv,
+      env: vaultProxy.mergeInjectionEnv(options.spokeCliEnv),
     });
 
   const buildWorktreeDiscovery = (binaryPath: string): WorktreeDiscoveryService =>
     new WorktreeDiscoveryService({
       harnessBinaryPath: normalizeNonEmptyString(options.spokeBinaryPath) ?? binaryPath,
       harnessArgsPrefix: options.spokeCliArgsPrefix,
-      env: options.spokeCliEnv,
+      env: vaultProxy.mergeInjectionEnv(options.spokeCliEnv),
     });
 
   let spokeManager = buildSpokeManager(currentAcpBinary);
@@ -703,11 +768,20 @@ export async function activate(
       const effectiveStateDbPath = enableSessionSync
         ? sessionSync.getDbPath()
         : currentStateDbPath;
+      let hostCommand = currentAcpBinary;
+      let hostArgs: readonly string[] = resolvedAcpArgs;
+      if (currentVaultInjectionMode === "cli-exec") {
+        const plan = planVaultExecSpawn(hostCommand, hostArgs, currentAcpBinary);
+        hostCommand = plan.command;
+        hostArgs = plan.args;
+      }
       const host = new HarnessAgentHostService({
-        command: currentAcpBinary,
-        args: resolvedAcpArgs,
+        command: hostCommand,
+        args: hostArgs,
         cwd: resolvedAcpCwd,
-        env: configuredStateDbPath ? { HARNESS_STATE_DB: effectiveStateDbPath } : undefined,
+        env: vaultProxy.mergeInjectionEnv(
+          configuredStateDbPath ? { HARNESS_STATE_DB: effectiveStateDbPath } : undefined
+        ),
         onPermissionRequest: (params) => {
           if (
             disposed ||
@@ -1003,6 +1077,7 @@ export async function activate(
       chatViewProvider.setTurnActive(false);
       stopHostGracefully(hostToStop);
       stopHostGracefully(initHostToStop);
+      vaultProxy.clear();
     },
   });
 
@@ -1014,6 +1089,7 @@ export async function activate(
     currentDefaultModel = next.defaultModel;
     currentPermissionMode = next.permissionMode;
     statusBar.updateAgentMode(next.startupMode);
+    currentVaultInjectionMode = next.vaultInjectionMode;
 
     const binaryChanged = next.acpBinary !== currentAcpBinary;
     const nextResolvedStateDbPath = resolveStateDbPath(next.stateDbPath);
@@ -1024,6 +1100,7 @@ export async function activate(
     if (binaryChanged) {
       spokeManager = buildSpokeManager(currentAcpBinary);
       worktreeDiscovery = buildWorktreeDiscovery(currentAcpBinary);
+      vaultCliRunner = buildVaultCliRunner(currentAcpBinary);
     }
 
     if (binaryChanged || dbPathChanged) {
@@ -1222,6 +1299,10 @@ export async function activate(
   trackDisposable(
     context,
     vscode.window.registerTreeDataProvider(WorktreeViewProvider.viewType, worktreeViewProvider)
+  );
+  trackDisposable(
+    context,
+    vscode.window.registerTreeDataProvider(VaultViewProvider.viewType, vaultViewProvider)
   );
 
   trackDisposable(
@@ -1493,6 +1574,61 @@ export async function activate(
 
   trackDisposable(
     context,
+    vscode.commands.registerCommand(
+      "koality.vaultRefresh",
+      async (): Promise<VaultAuthStatusSnapshot> => {
+        const snapshot = await authStatusService.getStatus(isWorkspaceTrusted());
+        vaultViewProvider.setSnapshot(snapshot);
+        if (!snapshot.available && snapshot.detail) {
+          chatViewProvider.postMilestone(vaultProxy.redact(snapshot.detail));
+        }
+        return snapshot;
+      }
+    )
+  );
+
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.vaultSignIn",
+      async (providerId?: unknown): Promise<VaultLoginResult | undefined> => {
+        const provider =
+          typeof providerId === "string" && providerId.trim().length > 0
+            ? providerId.trim().toLowerCase()
+            : "";
+        if (provider.length === 0) {
+          const missingProvider = "Specify a provider to authenticate, for example \"anthropic\" or \"gemini\".";
+          chatViewProvider.postMilestone(missingProvider);
+          await vscode.window.showWarningMessage(missingProvider);
+          return undefined;
+        }
+        if (!isWorkspaceTrusted()) {
+          const notice = `Workspace is not trusted; vault authentication for "${provider}" is disabled.`;
+          chatViewProvider.postMilestone(notice);
+          await vscode.window.showWarningMessage(notice);
+          return undefined;
+        }
+
+        chatViewProvider.postMilestone(`Starting PKCE sign-in for ${provider}...`);
+        const result = await vaultLoginService.login(provider);
+        if (result.ok) {
+          chatViewProvider.postMilestone(
+            `Sign-in for ${provider} completed; credentials are held by the harness CLI vault.`
+          );
+          await vscode.commands.executeCommand("koality.vaultRefresh");
+        } else {
+          const detail = result.detail ?? result.reason ?? "unknown failure";
+          const notice = `Sign-in for ${provider} failed: ${detail}`;
+          chatViewProvider.postMilestone(vaultProxy.redact(notice));
+          await vscode.window.showWarningMessage(vaultProxy.redact(notice));
+        }
+        return result;
+      }
+    )
+  );
+
+  trackDisposable(
+    context,
     vscode.commands.registerCommand("koality.cancelTurn", async (): Promise<boolean> => {
       return cancelActiveTurn();
     })
@@ -1699,6 +1835,8 @@ export async function activate(
     chatViewProvider,
     spokeHubViewProvider,
     worktreeViewProvider,
+    vaultViewProvider,
+    vaultProxy,
     sessionSync,
     compactionService,
     get spokeManager(): SpokeManagerService {
