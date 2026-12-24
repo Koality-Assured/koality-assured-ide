@@ -54,7 +54,7 @@
         {
           "id": "koality.worktreeView",
           "type": "tree",
-          "name": "Worktrees & Claims"
+          "name": "Workspaces & Agent Claims"
         },
         {
           "id": "koality.vaultView",
@@ -83,6 +83,14 @@
       {
         "command": "koality.refreshWorktrees",
         "title": "Koality: Refresh Worktrees & Claims"
+      },
+      {
+        "command": "koality.openWorktreeFile",
+        "title": "Koality: Open Worktree File (Read-Only Virtual Document)"
+      },
+      {
+        "command": "koality.spawnAgentTask",
+        "title": "Koality: Spawn Agent Task Worktree"
       },
       {
         "command": "koality.cancelTurn",

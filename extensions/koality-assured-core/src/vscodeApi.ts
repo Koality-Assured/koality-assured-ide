@@ -120,7 +120,50 @@ export interface UriLike {
   readonly path?: string;
   readonly query?: string;
   readonly fragment?: string;
+  readonly fsPath?: string;
   toString(): string;
+}
+
+export const FileType = {
+  Unknown: 0,
+  File: 1,
+  Directory: 2,
+  SymbolicLink: 64,
+} as const;
+
+export interface FileStat {
+  readonly type: number;
+  readonly ctime: number;
+  readonly mtime: number;
+  readonly size: number;
+}
+
+export interface FileChangeEvent {
+  readonly type: number;
+  readonly uri: UriLike;
+}
+
+export interface FileSystemProvider extends Disposable {
+  readonly onDidChangeFile: Event<FileChangeEvent[]>;
+  watch(uri: UriLike, options?: { readonly recursive?: boolean; readonly excludes?: readonly string[] }): Disposable;
+  stat(uri: UriLike): FileStat | Promise<FileStat>;
+  readFile(uri: UriLike): Uint8Array | Promise<Uint8Array>;
+  readDirectory?(uri: UriLike): Array<[string, number]> | Promise<Array<[string, number]>>;
+  createDirectory?(uri: UriLike): void | Promise<void>;
+  writeFile?(uri: UriLike, content: Uint8Array, options?: { readonly create?: boolean; readonly overwrite?: boolean }): void | Promise<void>;
+  delete?(uri: UriLike, options?: { readonly recursive?: boolean }): void | Promise<void>;
+  rename?(oldUri: UriLike, newUri: UriLike, options?: { readonly overwrite?: boolean }): void | Promise<void>;
+  copy?(source: UriLike, destination: UriLike, options?: { readonly overwrite?: boolean }): void | Promise<void>;
+}
+
+export interface TextDocumentLike {
+  readonly uri?: UriLike;
+  readonly fileName?: string;
+  readonly isDirty?: boolean;
+}
+
+export interface TextEditorLike {
+  readonly document?: TextDocumentLike;
 }
 
 export interface ConfigurationChangeEvent {
@@ -170,6 +213,14 @@ export interface VscodeApi {
       items: readonly T[],
       options?: { readonly placeHolder?: string }
     ): Promise<T | undefined>;
+    readonly activeTextEditor?: TextEditorLike;
+    readonly visibleTextEditors?: readonly TextEditorLike[];
+    showTextDocument?(
+      document: TextDocumentLike,
+      options?: { readonly preview?: boolean; readonly preserveFocus?: boolean }
+    ): Promise<unknown>;
+    onDidChangeActiveTextEditor?: Event<TextEditorLike | undefined>;
+    onDidChangeVisibleTextEditors?: Event<readonly TextEditorLike[]>;
   };
   readonly commands: {
     registerCommand(command: string, callback: (...args: unknown[]) => unknown): Disposable;
@@ -181,6 +232,12 @@ export interface VscodeApi {
     readonly onDidGrantWorkspaceTrust?: Event<void>;
     readonly onDidChangeConfiguration?: Event<ConfigurationChangeEvent>;
     getConfiguration(section?: string): WorkspaceConfiguration;
+    registerFileSystemProvider?(
+      scheme: string,
+      provider: FileSystemProvider,
+      options?: { readonly isCaseSensitive?: boolean; readonly label?: string }
+    ): Disposable;
+    openTextDocument?(target: UriLike | string): Promise<TextDocumentLike>;
   };
   readonly EventEmitter: new <T>() => EventEmitter<T>;
   readonly ThemeColor: new (id: string) => ThemeColor;

@@ -208,6 +208,10 @@ test("koality-assured-core package.json manifest matches requirements", () => {
       { id: "koality.vaultView", type: "tree" },
     ]
   );
+  assert.equal(
+    views.find((v) => v.id === "koality.worktreeView")?.name,
+    "Workspaces & Agent Claims"
+  );
 
   const commands = manifest.contributes?.commands ?? [];
   assert.deepEqual(
@@ -218,6 +222,8 @@ test("koality-assured-core package.json manifest matches requirements", () => {
       "koality.syncBaseline",
       "koality.compactSession",
       "koality.refreshWorktrees",
+      "koality.openWorktreeFile",
+      "koality.spawnAgentTask",
       "koality.cancelTurn",
       "koality.switchSession",
       "koality.newSession",

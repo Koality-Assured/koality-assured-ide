@@ -408,6 +408,7 @@ export class WorktreeDiscoveryService {
             status: claim.isStale ? "stale" : "active",
             ...(claim.isStale ? { isStale: true } : {}),
             ...(claim.staleReason ? { staleReason: claim.staleReason } : {}),
+            ...(claim.ageHuman ? { ageHuman: claim.ageHuman } : {}),
           });
         }
       }
@@ -591,6 +592,9 @@ export class WorktreeDiscoveryService {
       addClaimDir(path.join(gitCommonDir, "worktree-claims"));
     }
     addClaimDir(path.join(workspaceRoot, ".git", "worktree-claims"));
+    // Mirrors harness-cli git.LoadClaims: claim manifests also live next to
+    // the isolated worktrees under scratch/worktrees/<slug>.claim.json.
+    addClaimDir(path.join(workspaceRoot, "scratch", "worktrees"));
 
     for (const dir of claimDirs) {
       if (isUncPath(dir) || !existsSync(dir)) {
@@ -598,7 +602,11 @@ export class WorktreeDiscoveryService {
       }
       let entries: string[];
       try {
-        entries = (await readdir(dir)).filter((name) => name.endsWith(".json")).sort();
+        const dirents = await readdir(dir, { withFileTypes: true });
+        entries = dirents
+          .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+          .map((entry) => entry.name)
+          .sort();
       } catch {
         continue;
       }

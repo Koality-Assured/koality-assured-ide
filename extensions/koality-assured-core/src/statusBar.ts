@@ -40,6 +40,9 @@ export class HarnessStatusBarController implements Disposable {
 
   private readonly vscode: VscodeApi;
   private disposed = false;
+  private worktreeBranch = "main";
+  private worktreeSlug?: string;
+  private contentionSummary?: string;
 
   constructor(vscode: VscodeApi) {
     this.vscode = vscode;
@@ -62,8 +65,7 @@ export class HarnessStatusBarController implements Disposable {
     this.worktreeItem = vscode.window.createStatusBarItem(left, 99);
     this.worktreeItem.name = "Koality Active Worktree";
     this.worktreeItem.command = "koality.refreshWorktrees";
-    this.worktreeItem.tooltip = "Active Koality worktree and branch (click to refresh)";
-    this.updateWorktree("main");
+    this.renderWorktreeItem();
     this.worktreeItem.show();
 
     this.contextItem = vscode.window.createStatusBarItem(right, 100);
@@ -88,10 +90,30 @@ export class HarnessStatusBarController implements Disposable {
   }
 
   updateWorktree(branch: string, worktreeSlug?: string): void {
-    const normalizedBranch = branch.trim() || "main";
-    this.worktreeItem.text = worktreeSlug
-      ? `$(git-branch) ${worktreeSlug} (${normalizedBranch})`
-      : `$(git-branch) ${normalizedBranch}`;
+    this.worktreeBranch = branch.trim() || "main";
+    this.worktreeSlug = worktreeSlug;
+    this.renderWorktreeItem();
+  }
+
+  /**
+   * Area contention hint: surfaces claim-vs-editor overlap next to the
+   * active worktree indicator. Pass undefined to clear the state.
+   */
+  updateContention(summary?: string): void {
+    this.contentionSummary = summary && summary.trim().length > 0 ? summary.trim() : undefined;
+    this.renderWorktreeItem();
+  }
+
+  private renderWorktreeItem(): void {
+    const base = this.worktreeSlug
+      ? `$(git-branch) ${this.worktreeSlug} (${this.worktreeBranch})`
+      : `$(git-branch) ${this.worktreeBranch}`;
+    this.worktreeItem.text = this.contentionSummary
+      ? `${base} ⚠ ${this.contentionSummary}`
+      : base;
+    this.worktreeItem.tooltip = this.contentionSummary
+      ? `Agent claim contention: ${this.contentionSummary} (click to refresh worktrees)`
+      : "Active Koality worktree and branch (click to refresh)";
   }
 
   updateContextUsage(usedTokens: number, limitTokens: number): ContextUsageSummary {

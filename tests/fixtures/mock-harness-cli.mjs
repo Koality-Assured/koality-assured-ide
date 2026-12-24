@@ -208,6 +208,43 @@ async function main() {
     return;
   }
 
+  if (sub === "branch") {
+    // Mirrors internal/commands/branch.go: kebab-case slug validation,
+    // required --areas, and `--json` output of the git.Claim shape.
+    const slug = (args[1] ?? "").trim();
+    if (!/^[a-z0-9-]+$/.test(slug)) {
+      process.stderr.write(`slug must be kebab-case [a-z0-9-], got '${slug}'\n`);
+      process.exit(1);
+    }
+    if (typeof config.exitCodeFor?.branch === "number" && config.exitCodeFor.branch !== 0) {
+      process.stderr.write(config.failWithMessage ?? "branch failed\n");
+      process.exit(config.exitCodeFor.branch);
+    }
+    const areas = (parseFlagValue(args, "--areas") ?? "")
+      .split(",")
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    if (areas.length === 0) {
+      process.stderr.write("provide --areas (comma-separated top-level folders)\n");
+      process.exit(1);
+    }
+    const agent = parseFlagValue(args, "--agent") ?? "harness-operator";
+    const today = new Date().toISOString().slice(0, 10);
+    const claim = config.spawnClaim ?? {
+      slug,
+      branch: parseFlagValue(args, "--branch") ?? `agent/${today}-${slug}`,
+      areas,
+      agent,
+      created_at: new Date().toISOString(),
+      path: process.env.MOCK_HARNESS_SPAWN_ROOT
+        ? `${process.env.MOCK_HARNESS_SPAWN_ROOT}/scratch/worktrees/${slug}`
+        : "",
+      exists_on_disk: false,
+    };
+    process.stdout.write(JSON.stringify(claim));
+    return;
+  }
+
   if (sub === "auth" && args[1] === "login") {
     const statePath = process.env.MOCK_HARNESS_VAULT_STATE;
     if (!statePath) {

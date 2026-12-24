@@ -1,4 +1,5 @@
 import process from "node:process";
+import path from "node:path";
 import { HarnessAgentHostService } from "./acp/harnessAgentHostService.ts";
 import {
   classifyPermissionToolCall,
@@ -42,6 +43,21 @@ import type {
   HarnessSession,
 } from "./sync/sessionStoreTypes.ts";
 import {
+  deriveAgentTaskSlugFromArea,
+  localTimestampSlug,
+  spawnAgentTask,
+} from "./worktrees/agentTaskSpawnService.ts";
+import type { AgentTaskSpawnResult } from "./worktrees/agentTaskSpawnService.ts";
+import { WorktreeClaimWatcher } from "./worktrees/claimWatcher.ts";
+import {
+  computeClaimContention,
+  extractActiveEditorPaths,
+} from "./worktrees/claimContention.ts";
+import {
+  buildWorktreeVirtualUriString,
+  WorktreeDocumentService,
+} from "./worktrees/worktreeDocumentProvider.ts";
+import {
   ChatViewProvider,
   DEFAULT_CHAT_MAX_STREAM_CHARS,
   type ChatMessage,
@@ -69,6 +85,12 @@ const VALID_VAULT_INJECTION_MODES = new Set(["off", "in-memory", "cli-exec"]);
 const WORKBENCH_HARNESS_VIEW_COMMAND = "workbench.view.extension.koality-harness";
 const CHAT_VIEW_FOCUS_COMMAND = "koality.chatView.focus";
 const TURN_STREAM_TRUNCATION_NOTICE = "\n...[stream output truncated]";
+const MAIN_WORKSPACE_LABEL = "Main Workspace";
+const CONTENTION_DEBOUNCE_MS = 150;
+const WORKTREE_CLAIM_WATCHER_DIRS = (workspaceRoot: string): readonly string[] => [
+  path.join(workspaceRoot, ".git", "worktree-claims"),
+  path.join(workspaceRoot, "scratch", "worktrees"),
+];
 
 let activeInteractivePermissionPrompts = 0;
 
@@ -100,6 +122,7 @@ export interface ActivatedExtension {
   readonly compactionService: CompactionService;
   readonly spokeManager: SpokeManagerService;
   readonly worktreeDiscovery: WorktreeDiscoveryService;
+  readonly worktreeDocumentService: WorktreeDocumentService;
   readonly agentHost?: HarnessAgentHostService;
   readonly agentCapabilities?: AcpAgentCapabilities;
   readonly initializeResult?: Record<string, unknown>;
@@ -401,7 +424,20 @@ export async function activate(
   statusBar.updateAgentMode(initialConfig.startupMode);
 
   const spokeHubViewProvider = trackDisposable(context, new SpokeHubViewProvider(vscode));
-  const worktreeViewProvider = trackDisposable(context, new WorktreeViewProvider(vscode));
+  const worktreeViewProvider = trackDisposable(
+    context,
+    new WorktreeViewProvider(vscode, [], { mainWorkspaceName: MAIN_WORKSPACE_LABEL })
+  );
+  let lastWorktreeDiscovery: WorktreeDiscoveryResult | undefined;
+  const worktreeDocumentService = new WorktreeDocumentService(vscode, {
+    resolveWorktreeRoot: (worktreeId) =>
+      lastWorktreeDiscovery?.worktrees.find((wt) => wt.slug === worktreeId)?.path,
+  });
+  const registeredFsProvider = worktreeDocumentService.register();
+  if (registeredFsProvider) {
+    trackDisposable(context, registeredFsProvider);
+  }
+  trackDisposable(context, worktreeDocumentService);
   const vaultViewProvider = trackDisposable(
     context,
     new VaultViewProvider(vscode, {
@@ -1189,13 +1225,76 @@ export async function activate(
       })
     );
   }
+  const applyContentionUpdate = (): void => {
+    if (disposed) {
+      return;
+    }
+    if (!isWorkspaceTrusted()) {
+      worktreeViewProvider.setContention([]);
+      statusBar.updateContention(undefined);
+      return;
+    }
+    const editorPaths = extractActiveEditorPaths(vscode);
+    const matches =
+      editorPaths.length > 0 && lastWorktreeDiscovery
+        ? computeClaimContention(lastWorktreeDiscovery.worktrees, editorPaths, {
+            workspaceRoot: resolveWorkspaceRoot(),
+          })
+        : [];
+    worktreeViewProvider.setContention(matches);
+    if (matches.length > 0) {
+      const openFileCount = new Set(matches.flatMap((match) => match.matchedFiles)).size;
+      statusBar.updateContention(`${matches.length} claim(s), ${openFileCount} file(s)`);
+    } else {
+      statusBar.updateContention(undefined);
+    }
+  };
+
+  let contentionTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleContentionUpdate = (): void => {
+    if (disposed) {
+      return;
+    }
+    if (contentionTimer !== undefined) {
+      clearTimeout(contentionTimer);
+    }
+    contentionTimer = setTimeout(() => {
+      contentionTimer = undefined;
+      applyContentionUpdate();
+    }, CONTENTION_DEBOUNCE_MS);
+    contentionTimer.unref?.();
+  };
+
+  trackDisposable(context, {
+    dispose: () => {
+      if (contentionTimer !== undefined) {
+        clearTimeout(contentionTimer);
+        contentionTimer = undefined;
+      }
+    },
+  });
+
+  if (vscode.window?.onDidChangeActiveTextEditor) {
+    trackDisposable(context, vscode.window.onDidChangeActiveTextEditor(() => scheduleContentionUpdate()));
+  }
+  if (vscode.window?.onDidChangeVisibleTextEditors) {
+    trackDisposable(
+      context,
+      vscode.window.onDidChangeVisibleTextEditors(() => scheduleContentionUpdate())
+    );
+  }
+
   const refreshWorktreesInternal = async (): Promise<WorktreeDiscoveryResult | undefined> => {
     if (disposed) {
       return undefined;
     }
     if (!isWorkspaceTrusted()) {
       worktreeViewProvider.setWorktrees([]);
+      worktreeViewProvider.setMainWorkspace(undefined);
+      worktreeViewProvider.setContention([]);
+      lastWorktreeDiscovery = undefined;
       statusBar.updateWorktree("untrusted");
+      statusBar.updateContention(undefined);
       chatViewProvider.postMilestone(
         "Workspace is not trusted; external worktree discovery disabled."
       );
@@ -1206,14 +1305,23 @@ export async function activate(
       if (disposed) {
         return result;
       }
+      lastWorktreeDiscovery = result;
       worktreeViewProvider.setWorktrees(result.worktrees);
       const activeWorktree =
         result.worktrees.find((wt) => wt.active) ?? result.worktrees[0];
+      worktreeViewProvider.setMainWorkspace({
+        name: MAIN_WORKSPACE_LABEL,
+        path: result.workspaceRoot,
+        branch: activeWorktree?.branch,
+        slug: activeWorktree?.slug,
+        claims: activeWorktree?.claims ?? [],
+      });
       if (result.isGitRepo && activeWorktree) {
         statusBar.updateWorktree(activeWorktree.branch, activeWorktree.slug);
       } else if (!result.isGitRepo) {
         statusBar.updateWorktree("no-git");
       }
+      applyContentionUpdate();
       if (result.warnings.length > 0) {
         chatViewProvider.postMilestone(
           `Worktrees refreshed with warning: ${result.warnings[0]}`
@@ -1261,6 +1369,194 @@ export async function activate(
     } catch {
       // Non-fatal when live harness CLI is absent; preserve workspace catalog snapshot if present.
       await spokeManager.loadCatalogSnapshot(resolveWorkspaceRoot()).catch(() => undefined);
+    }
+  };
+
+  let claimWatcher: WorktreeClaimWatcher | undefined;
+  if (enableSpokeDiscovery) {
+    claimWatcher = new WorktreeClaimWatcher({
+      claimDirs: WORKTREE_CLAIM_WATCHER_DIRS(resolveWorkspaceRoot()),
+      onChange: () => {
+        if (!disposed) {
+          void refreshWorktreesInternal().catch(() => undefined);
+        }
+      },
+      debounceMs: CONTENTION_DEBOUNCE_MS,
+    });
+    claimWatcher.start();
+    trackDisposable(context, claimWatcher);
+  }
+
+  const openWorktreeFileInternal = async (
+    slugArg?: unknown,
+    relPathArg?: unknown
+  ): Promise<string | undefined> => {
+    if (disposed) {
+      return undefined;
+    }
+    if (!isWorkspaceTrusted()) {
+      const notice = "Workspace is not trusted; virtual worktree documents are disabled.";
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return undefined;
+    }
+    const worktrees = lastWorktreeDiscovery?.worktrees ?? [];
+    let slug =
+      typeof slugArg === "string" && slugArg.trim().length > 0 ? slugArg.trim() : undefined;
+    if (!slug) {
+      const agentWorktrees = worktrees.filter((wt) => !wt.active);
+      if (agentWorktrees.length === 0) {
+        chatViewProvider.postMilestone(
+          "No agent worktrees available to open; spawn an agent task first."
+        );
+        return undefined;
+      }
+      slug =
+        (await vscode.window.showQuickPick(
+          agentWorktrees.map((wt) => wt.slug),
+          { placeHolder: "Select agent worktree" }
+        )) ?? undefined;
+      if (!slug) {
+        return undefined;
+      }
+    }
+    const entry = worktrees.find((wt) => wt.slug === slug);
+    if (!entry) {
+      const msg = `Unknown worktree "${slug}". Refresh the Workspaces & Agent Claims drawer first.`;
+      chatViewProvider.postMilestone(msg);
+      await vscode.window.showWarningMessage(msg);
+      return undefined;
+    }
+    let relPath =
+      typeof relPathArg === "string" && relPathArg.trim().length > 0
+        ? relPathArg.trim()
+        : undefined;
+    if (!relPath) {
+      const candidates = worktreeDocumentService.listRootFiles(entry.path);
+      if (candidates.length === 0) {
+        chatViewProvider.postMilestone(`No readable files at the root of worktree "${slug}".`);
+        return undefined;
+      }
+      relPath =
+        (await vscode.window.showQuickPick(candidates, {
+          placeHolder: `Select file in ${slug}`,
+        })) ?? undefined;
+      if (!relPath) {
+        return undefined;
+      }
+    }
+    const uriString = buildWorktreeVirtualUriString(slug, relPath);
+    try {
+      // Containment + unknown-id validation happens before any editor call.
+      worktreeDocumentService.resolveAccess(slug, relPath);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const notice = `Could not open worktree document ${uriString}: ${detail}`;
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return undefined;
+    }
+    if (!vscode.workspace?.openTextDocument || !vscode.window?.showTextDocument) {
+      const notice = `Virtual document opening is unavailable in this environment (${uriString}).`;
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return undefined;
+    }
+    const uri = vscode.Uri?.parse
+      ? vscode.Uri.parse(uriString)
+      : {
+          scheme: "koality",
+          authority: "worktree",
+          path: `/${slug}/${relPath}`,
+          toString: () => uriString,
+        };
+    try {
+      const document = await vscode.workspace.openTextDocument(uri);
+      await vscode.window.showTextDocument(document, { preview: true });
+      chatViewProvider.postMilestone(
+        `Opened ${uriString} as a read-only virtual document; workspace folder and dirty buffers unchanged.`
+      );
+      return uriString;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const notice = `Could not open worktree document ${uriString}: ${detail}`;
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return undefined;
+    }
+  };
+
+  const spawnAgentTaskInternal = async (
+    request?: unknown
+  ): Promise<AgentTaskSpawnResult | undefined> => {
+    if (disposed) {
+      return undefined;
+    }
+    if (!isWorkspaceTrusted()) {
+      const notice = "Workspace is not trusted; agent task worktree spawning is disabled.";
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return undefined;
+    }
+    const req = isPlainObject(request) ? request : {};
+    const explicitAreas = Array.isArray(req.areas)
+      ? req.areas.filter(
+          (area): area is string => typeof area === "string" && area.trim().length > 0
+        )
+      : [];
+    const workspaceRoot = resolveWorkspaceRoot();
+    let areas = explicitAreas;
+    if (areas.length === 0) {
+      const segments = new Set<string>();
+      for (const editorPath of extractActiveEditorPaths(vscode)) {
+        const rel = path.relative(workspaceRoot, editorPath);
+        if (rel.length === 0 || rel.startsWith("..") || path.isAbsolute(rel)) {
+          continue;
+        }
+        const first = rel.split(/[\\/]+/)[0];
+        if (first && first.length > 0) {
+          segments.add(first);
+        }
+      }
+      areas = [...segments].sort();
+    }
+    if (areas.length === 0) {
+      const notice =
+        "Agent task needs an area claim: open an editor file inside a top-level folder or pass areas in the request.";
+      chatViewProvider.postMilestone(notice);
+      return undefined;
+    }
+    const explicitSlug = normalizeNonEmptyString(req.slug);
+    const slug =
+      explicitSlug ??
+      (deriveAgentTaskSlugFromArea(areas[0]) || localTimestampSlug());
+    const agent = normalizeNonEmptyString(req.agent) ?? "koality-ide";
+    try {
+      const result = await spawnAgentTask({
+        workspaceRoot,
+        slug,
+        areas,
+        agent,
+        harnessBinaryPath: currentAcpBinary,
+        harnessArgsPrefix: options.spokeCliArgsPrefix,
+        env: vaultProxy.mergeInjectionEnv(options.spokeCliEnv),
+      });
+      if (disposed) {
+        return result;
+      }
+      chatViewProvider.postMilestone(
+        `Spawned isolated agent worktree "${result.slug}" on branch ${result.branch} (${
+          result.mode === "harness-cli" ? "harness CLI" : "local git fallback"
+        }) under scratch/worktrees; developer buffers untouched.`
+      );
+      await vscode.commands.executeCommand("koality.refreshWorktrees");
+      return result;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const notice = `Agent task spawn failed: ${detail}`;
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return undefined;
     }
   };
 
@@ -1608,6 +1904,26 @@ export async function activate(
   trackDisposable(
     context,
     vscode.commands.registerCommand(
+      "koality.openWorktreeFile",
+      async (slugArg?: unknown, relPathArg?: unknown): Promise<string | undefined> => {
+        return openWorktreeFileInternal(slugArg, relPathArg);
+      }
+    )
+  );
+
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.spawnAgentTask",
+      async (request?: unknown): Promise<AgentTaskSpawnResult | undefined> => {
+        return spawnAgentTaskInternal(request);
+      }
+    )
+  );
+
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
       "koality.vaultRefresh",
       async (): Promise<VaultAuthStatusSnapshot> => {
         const snapshot = await authStatusService.getStatus(isWorkspaceTrusted());
@@ -1880,6 +2196,7 @@ export async function activate(
     get worktreeDiscovery(): WorktreeDiscoveryService {
       return worktreeDiscovery;
     },
+    worktreeDocumentService,
     get agentHost(): HarnessAgentHostService | undefined {
       return agentHost;
     },
