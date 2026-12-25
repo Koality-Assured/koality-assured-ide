@@ -203,6 +203,13 @@ async function handlePrompt(id, sessionId, text) {
       return;
     }
 
+    if (text.includes("[429]")) {
+      // Mirrors the real harness CLI: a provider HTTP 429 becomes a generic
+      // JSON-RPC -32000 "provider request failed" (internal/chat/acp.go:414-419).
+      respond(id, null, { code: -32000, message: "provider request failed" });
+      return;
+    }
+
     // Standard turn: thought -> plan -> tool_call -> tool_call_update -> message
     const callId = `call-${session.history.length + 1}`;
     sendUpdate(sessionId, {
@@ -233,7 +240,11 @@ async function handlePrompt(id, sessionId, text) {
       rawOutput: "file contents",
     });
 
-    const reply = `echo:${text}`;
+    const reply =
+      `echo:${text}` +
+      (session.reasoning
+        ? ` [reasoning:${session.reasoning.thinkingBudget}/${session.reasoning.effort || "off"}]`
+        : "");
     sendUpdate(sessionId, {
       sessionUpdate: "agent_message_chunk",
       messageId: `msg-${session.history.length + 1}`,
@@ -337,7 +348,7 @@ rl.on("line", (line) => {
         return;
       }
       const sessionId = `sess-${nextSessionNum++}`;
-      sessions.set(sessionId, { cwd: params.cwd, history: [] });
+      sessions.set(sessionId, { cwd: params.cwd, history: [], reasoning: params.reasoning ?? null });
       respond(id, { sessionId });
       break;
     }

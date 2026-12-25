@@ -5,6 +5,13 @@ import type {
   WebviewView,
   WebviewViewProvider,
 } from "../vscodeApi.ts";
+import {
+  THINKING_MAX_TOKENS,
+  THINKING_MIN_TOKENS,
+  describeReasoningControls,
+  type ReasoningControls,
+  type ReasoningEffort,
+} from "../telemetry/modelCatalog.ts";
 
 export interface ChatMessage {
   readonly role: "user" | "assistant" | "system";
@@ -17,7 +24,10 @@ export interface ChatRenderOptions {
   readonly milestone?: string;
   readonly streamText?: string;
   readonly turnActive?: boolean;
+  readonly reasoning?: ReasoningControls;
 }
+
+export type ReasoningControlSource = "budget" | "effort";
 
 export interface ChatViewCallbacks {
   /**
@@ -28,6 +38,17 @@ export interface ChatViewCallbacks {
   readonly onCompactRequested?: () => void | Promise<void>;
   readonly onCancelRequested?: () => void | Promise<void>;
   readonly onNewSessionRequested?: () => void | Promise<void>;
+  /** Slider, snap preset, or effort selector change from the control row. */
+  readonly onReasoningControlsChanged?: (
+    source: ReasoningControlSource,
+    value: number | string
+  ) => void | Promise<void>;
+  /** `/thinking` or `/effort` typed into the composer. */
+  readonly onReasoningCommand?: (text: string) => void | Promise<void>;
+  /** Local LLM HUD manual refresh (composer `/local` or header button). */
+  readonly onLocalHudRequested?: () => void | Promise<void>;
+  /** Staged command explicitly run by the user (Enter on a staged chip). */
+  readonly onRunStagedCommand?: (command: string) => void | Promise<void>;
 }
 
 export interface ChatViewLimits {
@@ -36,15 +57,43 @@ export interface ChatViewLimits {
   readonly maxTranscriptChars?: number;
   readonly maxStreamChars?: number;
   readonly maxMilestoneChars?: number;
+  readonly maxLocalHudChars?: number;
 }
+
+export interface DiffSummaryHunk {
+  readonly type: string;
+  readonly oldStart: number;
+  readonly newStart: number;
+  readonly preview: string;
+}
+
+/** Structured, already-bounded diff summary surfaced from the overlay worker. */
+export interface DiffSummaryPayload {
+  readonly fileKey: string;
+  readonly runIndex: number;
+  readonly final: boolean;
+  readonly degraded: boolean;
+  readonly insertions: number;
+  readonly deletions: number;
+  readonly hunkCount: number;
+  readonly hunks: readonly DiffSummaryHunk[];
+  readonly diagnosticsSuppressed: boolean;
+  readonly diagnosticsStable: boolean;
+}
+
+export const DIFF_SUMMARY_MAX_HUNKS = 8;
+export const DIFF_SUMMARY_MAX_PREVIEW_CHARS = 160;
+export const DIFF_SUMMARY_MAX_FILE_KEY_CHARS = 120;
 
 export const DEFAULT_CHAT_MAX_MESSAGES = 200;
 export const DEFAULT_CHAT_MAX_MESSAGE_CHARS = 32_768;
 export const DEFAULT_CHAT_MAX_TRANSCRIPT_CHARS = 512_000;
 export const DEFAULT_CHAT_MAX_STREAM_CHARS = 256_000;
 export const DEFAULT_CHAT_MAX_MILESTONE_CHARS = 4_096;
+export const DEFAULT_MAX_LOCAL_HUD_CHARS = 4_096;
 const MESSAGE_TRUNCATION_NOTICE = "\n...[truncated]";
 const STREAM_TRUNCATION_NOTICE = "\n...[stream output truncated]";
+const LOCAL_HUD_TRUNCATION_NOTICE = "\n...[hud truncated]";
 
 const HTML_ESCAPE_MAP: Readonly<Record<string, string>> = {
   "&": "&amp;",
@@ -83,6 +132,8 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
   private streamBuffer = "";
   private streamTruncated = false;
   private turnActive = false;
+  private reasoningState: ReasoningControls = { thinkingBudget: 0, effort: "" };
+  private maxLocalHudChars: number;
 
   constructor(
     vscode: VscodeApi,
@@ -121,6 +172,12 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       limits.maxMilestoneChars > 0
         ? Math.floor(limits.maxMilestoneChars)
         : DEFAULT_CHAT_MAX_MILESTONE_CHARS;
+    this.maxLocalHudChars =
+      typeof limits.maxLocalHudChars === "number" &&
+      Number.isFinite(limits.maxLocalHudChars) &&
+      limits.maxLocalHudChars > 0
+        ? Math.floor(limits.maxLocalHudChars)
+        : DEFAULT_MAX_LOCAL_HUD_CHARS;
   }
 
   private clampText(content: string, maxChars: number): string {
@@ -288,6 +345,56 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     }
   }
 
+  /** Current reasoning controls shown in the composer control row. */
+  getReasoningState(): ReasoningControls {
+    return { ...this.reasoningState };
+  }
+
+  /**
+   * Stores and renders the reasoning controls. Safe before the webview
+   * resolves: renderHtml() seeds the control row from this state.
+   */
+  setReasoningState(state: ReasoningControls): void {
+    const normalized: ReasoningControls = {
+      thinkingBudget: Math.min(
+        THINKING_MAX_TOKENS,
+        Math.max(0, Math.round(state.thinkingBudget) || 0)
+      ),
+      effort: (["", "low", "medium", "high"] as const).includes(
+        state.effort as ReasoningEffort
+      )
+        ? (state.effort as ReasoningEffort)
+        : "",
+    };
+    this.reasoningState = normalized;
+    if (this.view) {
+      void this.view.webview.postMessage({
+        type: "reasoningState",
+        thinkingBudget: normalized.thinkingBudget,
+        effort: normalized.effort,
+        description: describeReasoningControls(normalized),
+      });
+    }
+  }
+
+  /** Renders a bounded Local LLM HUD block produced on explicit refresh. */
+  postLocalHud(text: string): void {
+    const safeText = typeof text === "string" ? text : String(text ?? "");
+    let bounded = safeText;
+    if (bounded.length > this.maxLocalHudChars) {
+      bounded =
+        this.maxLocalHudChars <= LOCAL_HUD_TRUNCATION_NOTICE.length
+          ? bounded.slice(0, this.maxLocalHudChars)
+          : `${bounded.slice(0, this.maxLocalHudChars - LOCAL_HUD_TRUNCATION_NOTICE.length)}${LOCAL_HUD_TRUNCATION_NOTICE}`;
+    }
+    if (this.view) {
+      void this.view.webview.postMessage({
+        type: "localHud",
+        text: bounded,
+      });
+    }
+  }
+
   appendStreamChunk(chunk: string): void {
     if (!chunk || this.streamTruncated) {
       return;
@@ -329,6 +436,41 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     }
   }
 
+  /**
+   * Posts a bounded live diff summary (counts + hunk previews) from the
+   * streaming overlay worker. High-frequency: rendered into an aria-hidden
+   * region per the screen-reader audio-flooding mitigation.
+   */
+  postDiffSummary(payload: DiffSummaryPayload): void {
+    const fileKey = this.clampText(
+      typeof payload.fileKey === "string" ? payload.fileKey : "",
+      DIFF_SUMMARY_MAX_FILE_KEY_CHARS,
+    );
+    const hunks = (Array.isArray(payload.hunks) ? payload.hunks : [])
+      .slice(0, DIFF_SUMMARY_MAX_HUNKS)
+      .map((hunk) => ({
+        type: String(hunk?.type ?? "changed"),
+        oldStart: Number(hunk?.oldStart) || 0,
+        newStart: Number(hunk?.newStart) || 0,
+        preview: this.clampText(String(hunk?.preview ?? ""), DIFF_SUMMARY_MAX_PREVIEW_CHARS),
+      }));
+    if (this.view) {
+      void this.view.webview.postMessage({
+        type: "diffSummary",
+        fileKey,
+        runIndex: Number(payload.runIndex) || 0,
+        final: payload.final === true,
+        degraded: payload.degraded === true,
+        insertions: Math.max(0, Number(payload.insertions) || 0),
+        deletions: Math.max(0, Number(payload.deletions) || 0),
+        hunkCount: Math.max(0, Number(payload.hunkCount) || 0),
+        hunks,
+        diagnosticsSuppressed: payload.diagnosticsSuppressed === true,
+        diagnosticsStable: payload.diagnosticsStable === true,
+      });
+    }
+  }
+
   refreshHtml(): void {
     if (!this.view) {
       return;
@@ -338,6 +480,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       milestone: this.latestMilestone,
       streamText: this.streamBuffer,
       turnActive: this.turnActive,
+      reasoning: this.reasoningState,
     });
   }
 
@@ -357,6 +500,9 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
         ? `${rawStreamText.slice(0, Math.max(0, this.maxStreamChars - STREAM_TRUNCATION_NOTICE.length))}${STREAM_TRUNCATION_NOTICE}`
         : rawStreamText;
     const turnActive = options.turnActive ?? this.turnActive;
+    const reasoning: ReasoningControls = options.reasoning ?? this.reasoningState;
+    const reasoningDescription = describeReasoningControls(reasoning);
+    const reasoningOff = reasoning.thinkingBudget === 0;
 
     const renderedMessages = messages
       .map(
@@ -460,12 +606,55 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       background: var(--vscode-textBlockQuote-background, rgba(127, 127, 127, 0.1));
       min-height: 24px;
     }
+    .diff-summary {
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      padding: 4px 8px;
+      color: var(--vscode-descriptionForeground, #9d9d9d);
+      min-height: 0;
+    }
     .composer {
       display: flex;
       flex-direction: column;
       gap: 8px;
       border-top: 1px solid var(--vscode-panel-border, #3c3c3c);
       padding-top: 8px;
+    }
+    .reasoning-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+    }
+    .reasoning-label {
+      font-weight: 500;
+    }
+    .reasoning-presets {
+      display: flex;
+      gap: 4px;
+    }
+    .reasoning-preset {
+      padding: 2px 8px;
+      font-size: 11px;
+    }
+    #thinking-slider {
+      flex: 1 1 120px;
+      min-width: 100px;
+    }
+    #thinking-value {
+      font-variant-numeric: tabular-nums;
+      opacity: 0.9;
+    }
+    select {
+      border-radius: 4px;
+      border: 1px solid var(--vscode-input-border, #3c3c3c);
+      background: var(--vscode-input-background, #3c3c3c);
+      color: var(--vscode-input-foreground, #cccccc);
+      padding: 3px 6px;
+      font-size: 12px;
     }
     .composer-label {
       font-size: 12px;
@@ -514,6 +703,32 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       background: var(--vscode-button-secondaryBackground, #3a3d41);
       color: var(--vscode-button-secondaryForeground, #ffffff);
     }
+    .staged-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-height: 0;
+    }
+    .staged-row:empty + .staged-hint:empty {
+      display: none;
+    }
+    .staged-cmd {
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 11px;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding: 3px 8px;
+    }
+    .staged-dismiss {
+      padding: 3px 6px;
+      font-size: 11px;
+    }
+    .staged-hint {
+      font-size: 11px;
+      opacity: 0.8;
+    }
   </style>
 </head>
 <body>
@@ -522,6 +737,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     <div class="header-actions">
       <button type="button" id="new-session-btn" class="btn-secondary" title="Start a new chat session">New</button>
       <button type="button" id="compact-btn" class="btn-secondary" title="Compact session context">/compact</button>
+      <button type="button" id="local-hud-btn" class="btn-secondary" title="Refresh the Local LLM HUD (manual loopback probe)">Local</button>
     </div>
   </header>
 
@@ -535,7 +751,38 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     <div id="stream-output" class="stream-output" aria-hidden="true">${escapeHtml(streamText)}</div>
   </section>
 
+  <section aria-label="Streaming diff overlay summary">
+    <div id="diff-summary" class="diff-summary" aria-hidden="true"></div>
+  </section>
+
+  <section aria-label="Local LLM HUD">
+    <div id="local-hud" class="diff-summary" aria-live="off"></div>
+  </section>
+
+  <section aria-label="Staged terminal commands">
+    <div id="staged-row" class="staged-row" role="list" aria-label="Staged terminal commands (Tab to stage, Enter to run, Esc to dismiss)"></div>
+    <div id="staged-hint" class="staged-hint" aria-hidden="true"></div>
+  </section>
+
   <form id="composer-form" class="composer">
+    <div class="reasoning-row" role="group" aria-label="Reasoning controls">
+      <span class="reasoning-label">Thinking</span>
+      <input type="range" id="thinking-slider" name="thinking" min="${THINKING_MIN_TOKENS}" max="${THINKING_MAX_TOKENS}" step="1024" value="${reasoning.thinkingBudget > 0 ? reasoning.thinkingBudget : 8192}" aria-label="Thinking token budget slider"${reasoningOff ? " disabled" : ""} />
+      <span id="thinking-value">${escapeHtml(reasoningDescription)}</span>
+      <div class="reasoning-presets" aria-label="Thinking snap presets">
+        <button type="button" class="reasoning-preset" data-budget="2048" title="Low preset (2,048 tokens)">2k</button>
+        <button type="button" class="reasoning-preset" data-budget="8192" title="Medium preset (8,192 tokens)">8k</button>
+        <button type="button" class="reasoning-preset" data-budget="16384" title="High preset (16,384 tokens)">16k</button>
+        <button type="button" class="reasoning-preset" id="thinking-off-btn" title="Turn thinking off">Off</button>
+      </div>
+      <label for="effort-select" class="reasoning-label">Effort</label>
+      <select id="effort-select" aria-label="Reasoning effort selector">
+        <option value="off"${reasoning.thinkingBudget === 0 ? " selected" : ""}>off</option>
+        <option value="low"${reasoning.effort === "low" ? " selected" : ""}>low</option>
+        <option value="medium"${reasoning.effort === "medium" ? " selected" : ""}>medium</option>
+        <option value="high"${reasoning.effort === "high" ? " selected" : ""}>high</option>
+      </select>
+    </div>
     <label for="prompt-input" class="composer-label">Prompt</label>
     <textarea id="prompt-input" name="prompt" placeholder="Ask Koality Harness or enter a slash command..."></textarea>
     <div class="composer-actions">
@@ -554,18 +801,170 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       const input = document.getElementById("prompt-input");
       const newSessionBtn = document.getElementById("new-session-btn");
       const compactBtn = document.getElementById("compact-btn");
+      const localHudBtn = document.getElementById("local-hud-btn");
       const cancelBtn = document.getElementById("cancel-btn");
       const transcript = document.getElementById("transcript");
       const streamOutput = document.getElementById("stream-output");
+      const diffSummary = document.getElementById("diff-summary");
+      const localHud = document.getElementById("local-hud");
+      const thinkingSlider = document.getElementById("thinking-slider");
+      const thinkingValue = document.getElementById("thinking-value");
+      const effortSelect = document.getElementById("effort-select");
       const milestoneRegion = document.getElementById("status-milestones");
       const milestoneHint = document.querySelector(".milestone-hint");
+      const stagedRow = document.getElementById("staged-row");
+      const stagedHint = document.getElementById("staged-hint");
       const MAX_TRANSCRIPT_NODES = ${this.maxMessages};
+      const MAX_STAGED_COMMANDS = 3;
+      const MAX_STAGED_COMMAND_CHARS = 512;
+      const MAX_PROPOSED_COMMANDS = 8;
+      // Shell-ish fenced code blocks proposed by the agent (bounded scan).
+      const SHELL_LANGS = new Set(["", "bash", "sh", "shell", "zsh", "powershell", "pwsh", "ps1", "cmd", "bat"]);
+      const FENCE = new RegExp(String.fromCharCode(96, 96, 96) + "([A-Za-z0-9_-]*)\\r?\\n([\\\\s\\\\S]*?)" + String.fromCharCode(96, 96, 96), "g");
+      let proposedCommands = [];
+      let stagedCommands = [];
       const MAX_STREAM_CHARS = ${this.maxStreamChars};
       const STREAM_TRUNCATION_NOTICE = ${JSON.stringify(STREAM_TRUNCATION_NOTICE)};
       let streamTruncated = ${JSON.stringify(this.streamTruncated)};
+      let applyingReasoningState = ${JSON.stringify({
+        thinkingBudget: reasoning.thinkingBudget,
+        effort: reasoning.effort,
+      })};
 
-      function pruneTranscriptNodes() {
-        if (!transcript) {
+      function applyReasoningStateToControls(state) {
+        if (thinkingSlider) {
+          if (state.thinkingBudget > 0) {
+            thinkingSlider.value = String(state.thinkingBudget);
+            thinkingSlider.disabled = false;
+          } else {
+            thinkingSlider.disabled = true;
+          }
+        }
+        if (effortSelect) {
+          effortSelect.value = state.thinkingBudget === 0 ? "off" : state.effort;
+        }
+        if (thinkingValue) {
+          thinkingValue.textContent = String(state.description || "off");
+        }
+      }
+
+      function postReasoningChange(source, value) {
+        if (!vscode) {
+          return;
+        }
+        vscode.postMessage({ type: "reasoningChange", source: source, value: value });
+      }
+
+      if (thinkingSlider) {
+        thinkingSlider.addEventListener("input", function () {
+          if (thinkingSlider.disabled) {
+            return;
+          }
+          postReasoningChange("budget", Number(thinkingSlider.value));
+        });
+      }
+
+      if (effortSelect) {
+        effortSelect.addEventListener("change", function () {
+          postReasoningChange("effort", effortSelect.value);
+        });
+      }
+
+      const presetButtons =
+        typeof document.querySelectorAll === "function" ? document.querySelectorAll(".reasoning-preset") : [];
+      for (const presetButton of presetButtons) {
+        presetButton.addEventListener("click", function () {
+          if (presetButton.id === "thinking-off-btn") {
+            postReasoningChange("effort", "off");
+            return;
+          }
+          const budget = Number(presetButton.getAttribute("data-budget"));
+          if (budget > 0) {
+            postReasoningChange("budget", budget);
+          }
+        });
+      }
+
+      function extractProposedCommands(content) {
+        const found = [];
+        if (typeof content !== "string") {
+          return found;
+        }
+        FENCE.lastIndex = 0;
+        let match;
+        while ((match = FENCE.exec(content)) !== null && found.length < MAX_PROPOSED_COMMANDS) {
+          const lang = String(match[1] || "").toLowerCase();
+          if (!SHELL_LANGS.has(lang)) {
+            continue;
+          }
+          const body = String(match[2] || "").trim();
+          if (!body || body.length > MAX_STAGED_COMMAND_CHARS || body.indexOf("\\n") >= 0) {
+            continue;
+          }
+          if (found.indexOf(body) === -1) {
+            found.push(body);
+          }
+        }
+        return found;
+      }
+
+      function refreshProposedCommands(content, role) {
+        if (role !== "assistant") {
+          return;
+        }
+        proposedCommands = extractProposedCommands(content);
+        stagedCommands = stagedCommands.filter(function (cmd) {
+          return proposedCommands.indexOf(cmd) !== -1;
+        });
+        renderStagedRow();
+      }
+
+      function renderStagedRow() {
+        if (!stagedRow) {
+          return;
+        }
+        while (stagedRow.firstChild) {
+          stagedRow.removeChild(stagedRow.firstChild);
+        }
+        for (const command of stagedCommands) {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "staged-cmd";
+          chip.setAttribute("role", "listitem");
+          chip.title = "Enter: run this command (blocked for destructive commands). Esc: dismiss.";
+          chip.textContent = "$ " + command;
+          chip.addEventListener("click", function () {
+            runStagedCommand(command);
+          });
+          const dismiss = document.createElement("button");
+          dismiss.type = "button";
+          dismiss.className = "staged-dismiss";
+          dismiss.title = "Dismiss staged command";
+          dismiss.textContent = "\\u00d7";
+          dismiss.setAttribute("aria-label", "Dismiss staged command");
+          dismiss.addEventListener("click", function () {
+            stagedCommands = stagedCommands.filter(function (c) { return c !== command; });
+            renderStagedRow();
+          });
+          stagedRow.appendChild(chip);
+          stagedRow.appendChild(dismiss);
+        }
+        if (stagedHint) {
+          stagedHint.textContent = stagedCommands.length > 0
+            ? "Staged: Enter in the empty composer runs the first staged command; Esc dismisses. Auto-run is disabled for destructive commands."
+            : "";
+        }
+      }
+
+      function runStagedCommand(command) {
+        stagedCommands = stagedCommands.filter(function (c) { return c !== command; });
+        renderStagedRow();
+        if (vscode) {
+          vscode.postMessage({ type: "runStagedCommand", command: command });
+        }
+      }
+
+      function pruneTranscriptNodes() {        if (!transcript) {
           return;
         }
         if (typeof transcript.removeChild === "function") {
@@ -600,6 +999,35 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       }
 
       if (form && input) {
+        input.addEventListener("keydown", function (event) {
+          const hasStaged = stagedCommands.length > 0;
+          if (event.key === "Tab" && hasStaged === false) {
+            const next = proposedCommands.find(function (cmd) {
+              return stagedCommands.indexOf(cmd) === -1;
+            });
+            if (next) {
+              event.preventDefault();
+              stagedCommands.push(next);
+              if (stagedCommands.length > MAX_STAGED_COMMANDS) {
+                stagedCommands = stagedCommands.slice(stagedCommands.length - MAX_STAGED_COMMANDS);
+              }
+              renderStagedRow();
+            }
+            return;
+          }
+          if (event.key === "Enter" && hasStaged && input.value.trim() === "" && !event.shiftKey) {
+            // Staged-command run: Enter on the empty composer runs the first
+            // staged command instead of submitting an empty prompt.
+            event.preventDefault();
+            runStagedCommand(stagedCommands[0]);
+            return;
+          }
+          if (event.key === "Escape" && hasStaged) {
+            event.preventDefault();
+            stagedCommands = [];
+            renderStagedRow();
+          }
+        });
         form.addEventListener("submit", function (event) {
           event.preventDefault();
           const text = input.value.trim();
@@ -613,6 +1041,18 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
           } else if (text === "/new") {
             if (vscode) {
               vscode.postMessage({ type: "newSession" });
+            }
+          } else if (text === "/local") {
+            if (vscode) {
+              vscode.postMessage({ type: "localHudRequest" });
+            }
+          } else if (text === "/thinking" || text.startsWith("/thinking ")) {
+            if (vscode) {
+              vscode.postMessage({ type: "reasoningCommand", text: text });
+            }
+          } else if (text === "/effort" || text.startsWith("/effort ")) {
+            if (vscode) {
+              vscode.postMessage({ type: "reasoningCommand", text: text });
             }
           } else {
             if (vscode) {
@@ -641,6 +1081,14 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
         });
       }
 
+      if (localHudBtn) {
+        localHudBtn.addEventListener("click", function () {
+          if (vscode) {
+            vscode.postMessage({ type: "localHudRequest" });
+          }
+        });
+      }
+
       if (cancelBtn) {
         cancelBtn.addEventListener("click", function () {
           if (cancelBtn.disabled) {
@@ -659,6 +1107,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
         }
         if (msg.type === "message" && typeof msg.content === "string") {
           appendMessageNode(String(msg.role || "assistant"), msg.content);
+          refreshProposedCommands(msg.content, String(msg.role || "assistant"));
         } else if (msg.type === "replaceMessages" && Array.isArray(msg.messages) && transcript) {
           transcript.textContent = "";
           if (typeof transcript.removeChild === "function") {
@@ -681,6 +1130,12 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
               appendMessageNode(String(item.role || "assistant"), item.content);
             }
           }
+          const lastAssistant = boundedItems.filter(function (item) {
+            return item && String(item.role) === "assistant" && typeof item.content === "string";
+          }).pop();
+          if (lastAssistant) {
+            refreshProposedCommands(lastAssistant.content, "assistant");
+          }
         } else if (msg.type === "milestone" && typeof msg.text === "string") {
           if (milestoneRegion) {
             milestoneRegion.textContent = msg.text;
@@ -688,6 +1143,15 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
           if (milestoneHint) {
             milestoneHint.textContent = msg.text;
           }
+        } else if (msg.type === "reasoningState" && typeof msg.thinkingBudget === "number") {
+          applyingReasoningState = {
+            thinkingBudget: msg.thinkingBudget,
+            effort: typeof msg.effort === "string" ? msg.effort : "",
+            description: typeof msg.description === "string" ? msg.description : "off",
+          };
+          applyReasoningStateToControls(applyingReasoningState);
+        } else if (msg.type === "localHud" && typeof msg.text === "string" && localHud) {
+          localHud.textContent = msg.text;
         } else if (msg.type === "turnState" && typeof msg.active === "boolean" && cancelBtn) {
           cancelBtn.disabled = !msg.active;
         } else if (msg.type === "streamChunk" && typeof msg.chunk === "string" && streamOutput) {
@@ -713,6 +1177,28 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
         } else if (msg.type === "streamClear" && streamOutput) {
           streamOutput.textContent = "";
           streamTruncated = false;
+          if (diffSummary) {
+            diffSummary.textContent = "";
+          }
+        } else if (msg.type === "diffSummary" && diffSummary && typeof msg.fileKey === "string") {
+          const lines = [
+            "[diff] " + msg.fileKey +
+              " +" + (typeof msg.insertions === "number" ? msg.insertions : 0) +
+              " -" + (typeof msg.deletions === "number" ? msg.deletions : 0) +
+              " (" + (typeof msg.hunkCount === "number" ? msg.hunkCount : 0) + " hunk(s))" +
+              (msg.degraded ? " [degraded]" : "") +
+              (msg.final ? " [final]" : "") +
+              " diagnostics: " + (msg.diagnosticsSuppressed ? "suppressed (streaming)" : "flowing"),
+          ];
+          const boundedHunks = Array.isArray(msg.hunks) ? msg.hunks.slice(0, 8) : [];
+          for (const hunk of boundedHunks) {
+            if (hunk && typeof hunk.preview === "string") {
+              lines.push(
+                "  #" + hunk.type + " @" + hunk.oldStart + "->" + hunk.newStart + " " + hunk.preview
+              );
+            }
+          }
+          diffSummary.textContent = lines.join("\\n");
         }
       });
     })();
@@ -725,7 +1211,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     if (!raw || typeof raw !== "object") {
       return;
     }
-    const msg = raw as { type?: unknown; text?: unknown };
+    const msg = raw as { type?: unknown; text?: unknown; source?: unknown; value?: unknown; command?: unknown };
     if (msg.type === "newSession") {
       if (this.callbacks.onNewSessionRequested) {
         await this.callbacks.onNewSessionRequested();
@@ -748,6 +1234,33 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     }
     if (msg.type === "prompt" && typeof msg.text === "string") {
       await this.submitPrompt(msg.text);
+      return;
+    }
+    if (msg.type === "reasoningChange" && this.callbacks.onReasoningControlsChanged) {
+      const source = msg.source === "effort" ? "effort" : msg.source === "budget" ? "budget" : undefined;
+      const value = typeof msg.value === "number" || typeof msg.value === "string" ? msg.value : undefined;
+      if (source && value !== undefined) {
+        await this.callbacks.onReasoningControlsChanged(source, value);
+      }
+      return;
+    }
+    if (msg.type === "reasoningCommand" && typeof msg.text === "string") {
+      if (this.callbacks.onReasoningCommand) {
+        await this.callbacks.onReasoningCommand(msg.text);
+      }
+      return;
+    }
+    if (msg.type === "localHudRequest") {
+      if (this.callbacks.onLocalHudRequested) {
+        await this.callbacks.onLocalHudRequested();
+      }
+      return;
+    }
+    if (msg.type === "runStagedCommand" && typeof msg.command === "string") {
+      const command = msg.command.trim().slice(0, 512);
+      if (command.length > 0 && this.callbacks.onRunStagedCommand) {
+        await this.callbacks.onRunStagedCommand(command);
+      }
     }
   }
 

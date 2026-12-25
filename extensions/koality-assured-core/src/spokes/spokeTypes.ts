@@ -117,6 +117,8 @@ export interface AreaClaim {
   readonly status?: string;
   readonly isStale?: boolean;
   readonly staleReason?: string;
+  /** Humanized claim age, when known from claim inspection. */
+  readonly ageHuman?: string;
 }
 
 export interface WorktreeEntry {

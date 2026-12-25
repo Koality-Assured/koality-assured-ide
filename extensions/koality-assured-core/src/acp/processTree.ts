@@ -415,6 +415,29 @@ export function buildScrubbedEnv(
   return result;
 }
 
+/**
+ * Merges vault-resolved secret entries into an already scrubbed environment.
+ *
+ * Injection is strictly additive: entries are applied on top of the allowlisted
+ * base environment after ambient secret scrubbing, so vault-held tokens reach
+ * child processes even though the same variable names are stripped from the
+ * ambient process environment. Values must never be sourced from disk state.
+ */
+export function applyInjectedSecretEnv(
+  base: Record<string, string>,
+  injected: Readonly<Record<string, string | undefined>>,
+): Record<string, string> {
+  const result = { ...base };
+  for (const [key, value] of Object.entries(injected)) {
+    if (typeof value === "string" && value.length > 0) {
+      setEnvCaseAware(result, key, value);
+    } else {
+      deleteEnvCaseAware(result, key);
+    }
+  }
+  return result;
+}
+
 export type KillableChildProcess = Pick<
   ChildProcess,
   "pid" | "exitCode" | "signalCode" | "kill" | "once" | "off"
