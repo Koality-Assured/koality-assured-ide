@@ -1,0 +1,12 @@
+# VSIX packaging hygiene for the built-in Koality Assured Core extension.
+# Source, build config, and tests stay in the repository; only the compiled
+# output, media, and manifests ship.
+.vscode/**
+.vscode-test/**
+src/**
+out/**/*.map
+tsconfig.json
+*.ts
+**/*.ts
+.eslintignore
+.eslintrc*

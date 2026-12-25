@@ -130,6 +130,8 @@ export interface ExtensionContext {
   readonly extensionUri?: unknown;
   readonly globalStorageUri?: unknown;
   readonly workspaceState?: WorkspaceState;
+  /** Slice 12 auto-updater: global persisted state (feature-detected). */
+  readonly globalState?: WorkspaceState;
 }
 
 export interface UriLike {
@@ -280,6 +282,10 @@ export interface WorkspaceConfiguration {
   inspect?<T>(section: string): WorkspaceConfigurationInspection<T> | undefined;
 }
 
+export interface SelfExtensionLike {
+  readonly packageJSON?: { readonly version?: unknown };
+}
+
 export interface VscodeApi {
   readonly window: {
     registerWebviewViewProvider(
@@ -359,6 +365,13 @@ export interface VscodeApi {
     readonly uriScheme?: string;
     readonly openExternal?: (uri: UriLike) => Promise<boolean> | boolean;
     readonly clipboard?: ClipboardApi;
+  };
+  /**
+   * Slice 12 auto-updater: resolved own-extension identity for the running
+   * version (feature-detected; tests may omit it entirely).
+   */
+  readonly extensions?: {
+    getExtension?(extensionId: string): SelfExtensionLike | undefined;
   };
 }
 

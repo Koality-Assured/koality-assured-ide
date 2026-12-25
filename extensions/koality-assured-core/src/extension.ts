@@ -120,6 +120,11 @@ import {
   type VscodeApi,
   type WorkspaceConfiguration,
 } from "./vscodeApi.ts";
+import {
+  DEFAULT_UPDATE_ENDPOINT,
+  runUpdateCheck,
+  type UpdateCheckOutcome,
+} from "./update/updateChecker.ts";
 
 const DEFAULT_CONTEXT_LIMIT_TOKENS = 128_000;
 const DEFAULT_ACP_BINARY = "koality-harness";
@@ -167,6 +172,14 @@ export interface ActivateOptions {
   readonly localProbeTargets?: readonly LocalProbeTarget[];
   /** Test/config seam for the Slice 11 terminal→agent bridge mode. */
   readonly terminalAgentBridgeMode?: TerminalBridgeMode;
+  /** Test seam: running IDE/extension version for the Slice 12 updater. */
+  readonly ideVersion?: string;
+  /** Test/diagnostic seam for the Slice 12 update-endpoint fetch. */
+  readonly updateFetch?: (url: string, init?: { signal?: AbortSignal }) => Promise<Response>;
+  /** Test seam: monotonic-ish clock for the Slice 12 update interval floor. */
+  readonly updateNow?: () => number;
+  /** Test seam: update check interval override (ms). */
+  readonly updateIntervalMs?: number;
 }
 
 export interface ActivatedExtension {
@@ -185,6 +198,8 @@ export interface ActivatedExtension {
   readonly semanticMergePanel: SemanticMergePanel;
   /** Slice 11 terminal→agent bridge (undefined when off/untrusted). */
   readonly terminalBridge?: TerminalAgentBridge;
+  /** Slice 12 updater: one information-only check (manual bypasses gates). */
+  checkForUpdates(manual?: boolean): Promise<UpdateCheckOutcome | undefined>;
   readonly getTerminalResults: () => readonly TerminalCommandResult[];
   readonly agentHost?: HarnessAgentHostService;
   readonly agentCapabilities?: AcpAgentCapabilities;
@@ -2737,6 +2752,62 @@ export async function activate(
     })
   );
 
+  // --- Auto-updater (Slice 12) ----------------------------------------------
+  // Information-only update checker. Both knobs are application-scoped, so
+  // workspace content can never set them; the consent gate is the explicit
+  // `koality.updateCheckEnabled` opt-in (default false). The automatic path
+  // is additionally floored by MIN_CHECK_INTERVAL_MS (no polling loops);
+  // `koality.checkForUpdates` is an explicit user action and bypasses both
+  // gates. NO auto-download, NO auto-install: a newer release surfaces as an
+  // information notification whose only action opens the release page.
+  const resolveRunningIdeVersion = (): string | undefined => {
+    const explicit = normalizeNonEmptyString(options.ideVersion);
+    if (explicit) {
+      return explicit;
+    }
+    // Feature-detected: the packaged extension resolves its own manifest.
+    const self = vscode.extensions?.getExtension?.("koality-assured.koality-assured-core");
+    const version = self?.packageJSON?.version;
+    return typeof version === "string" ? version : undefined;
+  };
+  const checkForUpdatesInternal = async (
+    manual?: boolean
+  ): Promise<UpdateCheckOutcome | undefined> => {
+    if (disposed) {
+      return undefined;
+    }
+    const koalityConfig = vscode.workspace?.getConfiguration?.("koality");
+    const enabled = koalityConfig?.get<boolean>("updateCheckEnabled", false) === true;
+    const endpoint =
+      koalityConfig?.get<string>("updateEndpoint", DEFAULT_UPDATE_ENDPOINT) ??
+      DEFAULT_UPDATE_ENDPOINT;
+    const fetchImpl =
+      options.updateFetch ??
+      ((url: string, init?: { signal?: AbortSignal }) => fetch(url, init));
+    return runUpdateCheck({
+      vscode,
+      enabled,
+      endpoint,
+      currentVersion: resolveRunningIdeVersion(),
+      globalState: context.globalState,
+      fetchImpl,
+      now: options.updateNow,
+      manual,
+      ...(options.updateIntervalMs !== undefined
+        ? { intervalMs: options.updateIntervalMs }
+        : {}),
+    });
+  };
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.checkForUpdates",
+      async (): Promise<UpdateCheckOutcome | undefined> => {
+        return checkForUpdatesInternal(true);
+      }
+    )
+  );
+
   // --- Terminal→agent feed commands (Slice 11) ------------------------------
   // Explicit user invocation only: injects the latest bounded terminal result
   // into the EXISTING prompt path (submitPrompt → onPromptSubmitted →
@@ -2862,6 +2933,11 @@ export async function activate(
     void refreshSpokesInternal().catch(() => undefined);
   }
 
+  // Slice 12: one opt-in automatic update check per activation (bounded,
+  // information-only, default OFF). Fire-and-forget; failures degrade to a
+  // skipped/none outcome inside runUpdateCheck and never block activation.
+  void checkForUpdatesInternal(false).catch(() => undefined);
+
   // Agent-first boot: reveal the Koality Harness view container and focus Agent Chat.
   await executeAgentStartupFocus(vscode, initialConfig.startupMode);
 
@@ -2886,6 +2962,8 @@ export async function activate(
     get terminalBridge(): TerminalAgentBridge | undefined {
       return terminalBridge;
     },
+    checkForUpdates: (manual?: boolean): Promise<UpdateCheckOutcome | undefined> =>
+      checkForUpdatesInternal(manual),
     getTerminalResults: (): readonly TerminalCommandResult[] =>
       terminalBridge?.getResults() ?? [],
     get agentHost(): HarnessAgentHostService | undefined {

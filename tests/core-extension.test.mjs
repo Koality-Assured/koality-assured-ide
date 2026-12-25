@@ -233,6 +233,7 @@ test("koality-assured-core package.json manifest matches requirements", () => {
       "koality.vaultSignIn",
       "koality.sendTerminalContextToAgent",
       "koality.runStagedTerminalCommand",
+      "koality.checkForUpdates",
     ]
   );
 
@@ -262,6 +263,17 @@ test("koality-assured-core package.json manifest matches requirements", () => {
   assert.equal(configProps["koality.terminalAgentBridge"]?.default, "off");
   assert.equal(configProps["koality.terminalAgentBridge"]?.scope, "application");
   assert.equal(configProps["koality.terminalAgentBridge"]?.restricted, undefined);
+
+  // Slice 12: information-only updater knobs (explicit opt-in, default off).
+  assert.equal(configProps["koality.updateCheckEnabled"]?.type, "boolean");
+  assert.equal(configProps["koality.updateCheckEnabled"]?.default, false);
+  assert.equal(configProps["koality.updateCheckEnabled"]?.scope, "application");
+  assert.ok(configProps["koality.updateEndpoint"]);
+  assert.equal(configProps["koality.updateEndpoint"]?.scope, "application");
+  assert.equal(
+    configProps["koality.updateEndpoint"]?.default,
+    "https://api.github.com/repos/Koality-Assured/koality-assured-ide/releases/latest"
+  );
 
   assert.equal(manifest.capabilities?.untrustedWorkspaces?.supported, "limited");
   assert.deepEqual(manifest.capabilities?.untrustedWorkspaces?.restrictedConfigurations, [
