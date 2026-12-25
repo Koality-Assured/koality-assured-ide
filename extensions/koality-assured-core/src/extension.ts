@@ -109,8 +109,8 @@ import {
   type TerminalCommandResult,
 } from "./terminal/terminalAgentBridge.ts";
 import {
-  describeDestructiveReason,
-  isDestructiveCommand,
+  evaluateStagedCommand,
+  type CommandSafetyVerdict,
 } from "./terminal/commandGuard.ts";
 import {
   resolveVscodeApi,
@@ -2803,12 +2803,14 @@ export async function activate(
           await vscode.window.showWarningMessage(notice);
           return { ran: false, mode: "blocked" };
         }
-        const destructiveReason = isDestructiveCommand(command)
-          ? describeDestructiveReason(command)
-          : undefined;
+        // Fail-closed staged-run classification: auto-run ONLY when the guard
+        // positively classifies the command as safe. Destructive AND
+        // unclassifiable commands (shell operators with unmodeled targets,
+        // unknown programs, dot-sourced scripts) degrade to the manual path.
+        const verdict: CommandSafetyVerdict = evaluateStagedCommand(command);
         const shellIntegration = vscode.window.activeTerminal?.shellIntegration;
         const canExecute =
-          !destructiveReason &&
+          verdict.classification === "safe" &&
           typeof shellIntegration?.executeCommand === "function";
         if (canExecute && shellIntegration?.executeCommand) {
           // Explicit user invocation (Enter on a staged chip): the command was
@@ -2824,9 +2826,11 @@ export async function activate(
         // the user pastes manually. This staging UX is a convenience, NOT a
         // security boundary.
         const reason =
-          destructiveReason !== undefined
-            ? `auto-run blocked by the destructive-command guard (${destructiveReason})`
-            : "native shell integration unavailable";
+          verdict.classification === "destructive"
+            ? `auto-run blocked by the destructive-command guard (${verdict.reason})`
+            : verdict.classification === "unclassified"
+              ? `auto-run blocked (unclassifiable command; fail-closed guard: ${verdict.reason})`
+              : "native shell integration unavailable";
         let copied = false;
         if (vscode.env?.clipboard) {
           try {

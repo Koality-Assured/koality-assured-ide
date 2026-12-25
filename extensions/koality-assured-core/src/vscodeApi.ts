@@ -264,6 +264,13 @@ export interface TerminalShellExecutionEvent {
   readonly execution: TerminalShellExecutionLike;
 }
 
+// `window.onDidCloseTerminal` verified stable at the pinned
+// microsoft/vscode 1.147.0 vscode.d.ts (line 11188:
+// `export const onDidCloseTerminal: Event<Terminal>`).
+export interface TerminalCloseEventish {
+  readonly terminal: TerminalLike;
+}
+
 export interface ClipboardApi {
   writeText(value: string): Promise<void> | void;
 }
@@ -315,6 +322,7 @@ export interface VscodeApi {
     onDidChangeTerminalShellIntegration?: Event<TerminalShellIntegrationEvent>;
     onDidStartTerminalShellExecution?: Event<TerminalShellExecutionEvent>;
     onDidEndTerminalShellExecution?: Event<TerminalShellExecutionEvent>;
+    onDidCloseTerminal?: Event<TerminalLike>;
   };
   readonly commands: {
     registerCommand(command: string, callback: (...args: unknown[]) => unknown): Disposable;

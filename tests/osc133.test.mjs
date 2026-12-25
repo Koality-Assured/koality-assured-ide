@@ -24,7 +24,7 @@ const fullSession = (cmd, output, exit) =>
   `${promptStart()}${commandStart(cmd)}${outputStart()}${output}${commandEnd(exit)}${promptStart()}`;
 
 test("OSC 133 parser emits the full structured event set for a session (BEL terminator)", () => {
-  const parser = new Osc133Parser();
+  const parser = new Osc133Parser({ now: () => 0 });
   const events = parser.push(fullSession("ls -la", "file1\nfile2\n", 0));
   assert.deepEqual(events, [
     { type: "prompt-start" },
@@ -161,12 +161,20 @@ test("exit code parsing: numeric, omitted (0), garbage (0), negative", () => {
     ["abc", 0],
     ["-1", -1],
     ["2", 2],
+    // MINOR fix: parseInt-style numeric-prefix acceptance is gone.
+    ["1junk", 0],
+    ["1 junk", 0],
+    ["++1", 0],
   ];
   for (const [raw, expected] of cases) {
     const parser = new Osc133Parser();
     const events = parser.push(`${commandStart()}${commandEnd(raw)}`);
     assert.equal(events[1].exitCode, expected, `raw "${raw}"`);
   }
+  // Clean decimal fields are untouched by the strict parse.
+  const clean = new Osc133Parser();
+  const events = clean.push(`${commandStart()}${commandEnd(7)}`);
+  assert.equal(events[1].exitCode, 7);
 });
 
 test("duration uses the injected clock from command start to end", () => {

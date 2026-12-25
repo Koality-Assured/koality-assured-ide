@@ -294,8 +294,11 @@ export class Osc133Parser {
         return;
       }
       case "D": {
-        const rawExit = segments[1] ?? "";
-        const parsed = Number.parseInt(rawExit, 10);
+        // Strict decimal field: only a fully-decimal (optionally signed)
+        // exit code is accepted; garbage like "1junk" is treated as absent
+        // and falls back to the documented default (0).
+        const rawExit = (segments[1] ?? "").trim();
+        const parsed = /^-?\d+$/.test(rawExit) ? Number.parseInt(rawExit, 10) : Number.NaN;
         const exitCode = Number.isSafeInteger(parsed) ? parsed : 0;
         const durationMs =
           this.commandStartAt !== undefined
