@@ -119,6 +119,14 @@
       {
         "command": "koality.vaultSignIn",
         "title": "Koality: Sign In to Provider Vault"
+      },
+      {
+        "command": "koality.sendTerminalContextToAgent",
+        "title": "Koality: Send Last Terminal Result to Agent (Read-Only Feed)"
+      },
+      {
+        "command": "koality.runStagedTerminalCommand",
+        "title": "Koality: Run Staged Terminal Command (Destructive Commands Blocked From Auto-Run)"
       }
     ],
     "configuration": {
@@ -175,6 +183,17 @@
           "scope": "application",
           "restricted": true,
           "description": "How provider credentials reach child processes: \"in-memory\" merges vault-held tokens into the scrubbed child environment, \"cli-exec\" delegates injection to the harness CLI exec wrapper, \"off\" disables injection."
+        },
+        "koality.terminalAgentBridge": {
+          "type": "string",
+          "enum": [
+            "off",
+            "native",
+            "all"
+          ],
+          "default": "off",
+          "scope": "application",
+          "description": "Read-only terminal-to-agent context feed (Slice 11): \"native\" uses Code-OSS shell integration events, \"all\" additionally parses OSC 133 markers from raw terminal data of terminals without shell integration, \"off\" disables the feed. Security story: the feed never executes or spawns anything; it only reports completed commands with bounded excerpts, and untrusted content must be escaped before rendering. Default off: enabling routes untrusted terminal output into agent prompts, so it is an explicit opt-in and is forced off in untrusted workspaces."
         }
       }
     }

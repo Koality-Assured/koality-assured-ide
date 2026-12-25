@@ -207,6 +207,67 @@ export interface WorkspaceConfigurationInspection<T> {
   readonly workspaceFolderValue?: T;
 }
 
+// --- Terminal surface (Slice 11) -------------------------------------------
+// Optional members: every terminal API is feature-detected at runtime so the
+// extension degrades gracefully in environments (and test mocks) that lack
+// them. Only what Slice 11 consumes is typed; this is the verified boundary.
+
+export interface TerminalShellExecutionLike {
+  /** The command line as reported by the shell integration. */
+  readonly commandLine: string;
+  readonly cwd?: unknown;
+  /** Number exit code once available; may be undefined while running. */
+  readonly exitCode?: number | undefined;
+  /** Async-iterable raw output stream (native path excerpt capture). */
+  read?: () => AsyncIterable<string>;
+}
+
+export interface TerminalShellIntegrationLike {
+  /**
+   * Signature verified against Code-OSS 1.147 `vscode.d.ts` (line 7885):
+   * `executeCommand(commandLine: string): TerminalShellExecution` — no args
+   * parameter at this pin.
+   */
+  executeCommand?(commandLine: string): TerminalShellExecutionLike;
+}
+
+export interface TerminalLike {
+  readonly name?: string;
+  shellIntegration?: TerminalShellIntegrationLike;
+}
+
+export interface TerminalDataEvent {
+  readonly terminal: TerminalLike;
+  readonly data: string;
+}
+
+// API-provenance note (verified against the pinned microsoft/vscode tag
+// 1.147.0 `src/vscode-dts/vscode.d.ts`):
+//  - STABLE: `Terminal.shellIntegration`, `window.onDidChangeTerminalShellIntegration`,
+//    `window.onDidStart/EndTerminalShellExecution`, `TerminalShellExecution.exitCode`,
+//    `TerminalShellExecution.read(): AsyncIterable<string>`, `window.activeTerminal`,
+//    `window.onDidChangeActiveTerminal`, `env.clipboard.writeText`.
+//  - PROPOSED ONLY at this pin: `window.onDidWriteTerminalData` lives in
+//    `vscode.proposed.terminalDataWriteEvent.d.ts` (issue #78502, not promoted
+//    due to performance concerns). It is therefore undefined for stock
+//    extensions; the Patch-and-Overlay build pipeline can enable it for this
+//    built-in system extension. Every use is feature-detected, so the bridge
+//    degrades to native-only parsing when the data stream is unavailable.
+
+export interface TerminalShellIntegrationEvent {
+  readonly terminal: TerminalLike;
+  readonly shellIntegration?: TerminalShellIntegrationLike;
+}
+
+export interface TerminalShellExecutionEvent {
+  readonly terminal: TerminalLike;
+  readonly execution: TerminalShellExecutionLike;
+}
+
+export interface ClipboardApi {
+  writeText(value: string): Promise<void> | void;
+}
+
 export interface WorkspaceConfiguration {
   get<T>(section: string, defaultValue?: T): T;
   inspect?<T>(section: string): WorkspaceConfigurationInspection<T> | undefined;
@@ -244,6 +305,16 @@ export interface VscodeApi {
       title: string,
       showOptions?: WebviewPanelShowOptions
     ): WebviewPanelLike | undefined;
+    // --- Terminal surface (Slice 11, all optional / feature-detected) ---
+    // Note: `onDidWriteTerminalData` is a PROPOSED API at this pin (see the
+    // provenance note above); it is undefined unless the build pipeline
+    // enables proposed APIs for this built-in extension.
+    readonly activeTerminal?: TerminalLike;
+    onDidChangeActiveTerminal?: Event<TerminalLike | undefined>;
+    onDidWriteTerminalData?: Event<TerminalDataEvent>;
+    onDidChangeTerminalShellIntegration?: Event<TerminalShellIntegrationEvent>;
+    onDidStartTerminalShellExecution?: Event<TerminalShellExecutionEvent>;
+    onDidEndTerminalShellExecution?: Event<TerminalShellExecutionEvent>;
   };
   readonly commands: {
     registerCommand(command: string, callback: (...args: unknown[]) => unknown): Disposable;
@@ -279,6 +350,7 @@ export interface VscodeApi {
     readonly appName?: string;
     readonly uriScheme?: string;
     readonly openExternal?: (uri: UriLike) => Promise<boolean> | boolean;
+    readonly clipboard?: ClipboardApi;
   };
 }
 

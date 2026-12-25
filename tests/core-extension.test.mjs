@@ -231,6 +231,8 @@ test("koality-assured-core package.json manifest matches requirements", () => {
       "koality.closeSession",
       "koality.vaultRefresh",
       "koality.vaultSignIn",
+      "koality.sendTerminalContextToAgent",
+      "koality.runStagedTerminalCommand",
     ]
   );
 
@@ -256,6 +258,10 @@ test("koality-assured-core package.json manifest matches requirements", () => {
   assert.equal(configProps["koality.vaultInjectionMode"]?.default, "in-memory");
   assert.equal(configProps["koality.vaultInjectionMode"]?.scope, "application");
   assert.equal(configProps["koality.vaultInjectionMode"]?.restricted, true);
+  assert.deepEqual(configProps["koality.terminalAgentBridge"]?.enum, ["off", "native", "all"]);
+  assert.equal(configProps["koality.terminalAgentBridge"]?.default, "off");
+  assert.equal(configProps["koality.terminalAgentBridge"]?.scope, "application");
+  assert.equal(configProps["koality.terminalAgentBridge"]?.restricted, undefined);
 
   assert.equal(manifest.capabilities?.untrustedWorkspaces?.supported, "limited");
   assert.deepEqual(manifest.capabilities?.untrustedWorkspaces?.restrictedConfigurations, [

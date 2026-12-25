@@ -100,7 +100,19 @@ import {
   withSecondaryQuotaState,
   type QuotaStateReadResult,
   type SecondaryQuotaState,
-} from "./telemetry/frontierDeferral.ts";import {
+} from "./telemetry/frontierDeferral.ts";
+import {
+  RateGate,
+  TerminalAgentBridge,
+  buildTerminalContextPrompt,
+  type TerminalBridgeMode,
+  type TerminalCommandResult,
+} from "./terminal/terminalAgentBridge.ts";
+import {
+  describeDestructiveReason,
+  isDestructiveCommand,
+} from "./terminal/commandGuard.ts";
+import {
   resolveVscodeApi,
   type Disposable,
   type ExtensionContext,
@@ -117,6 +129,10 @@ const MAX_CONCURRENT_INTERACTIVE_PROMPTS = 4;
 const VALID_PERMISSION_MODES = new Set(["ask", "auto-edit", "yolo"]);
 const VALID_STARTUP_MODES = new Set(["agent", "editor"]);
 const VALID_VAULT_INJECTION_MODES = new Set(["off", "in-memory", "cli-exec"]);
+const VALID_TERMINAL_BRIDGE_MODES = new Set(["off", "native", "all"]);
+const MAX_STAGED_COMMAND_CHARS = 512;
+const TERMINAL_MILESTONE_WINDOW_MS = 60_000;
+const TERMINAL_MILESTONE_MAX_EVENTS = 10;
 const WORKBENCH_HARNESS_VIEW_COMMAND = "workbench.view.extension.koality-harness";
 const CHAT_VIEW_FOCUS_COMMAND = "koality.chatView.focus";
 const TURN_STREAM_TRUNCATION_NOTICE = "\n...[stream output truncated]";
@@ -149,6 +165,8 @@ export interface ActivateOptions {
   /** Test/diagnostic seam returning the `harness local onboarding --json` payload. */
   readonly localHardwareProfileLoader?: () => Promise<unknown>;
   readonly localProbeTargets?: readonly LocalProbeTarget[];
+  /** Test/config seam for the Slice 11 terminal→agent bridge mode. */
+  readonly terminalAgentBridgeMode?: TerminalBridgeMode;
 }
 
 export interface ActivatedExtension {
@@ -165,6 +183,9 @@ export interface ActivatedExtension {
   readonly worktreeDocumentService: WorktreeDocumentService;
   readonly streamingDiff: StreamingDiffService;
   readonly semanticMergePanel: SemanticMergePanel;
+  /** Slice 11 terminal→agent bridge (undefined when off/untrusted). */
+  readonly terminalBridge?: TerminalAgentBridge;
+  readonly getTerminalResults: () => readonly TerminalCommandResult[];
   readonly agentHost?: HarnessAgentHostService;
   readonly agentCapabilities?: AcpAgentCapabilities;
   readonly initializeResult?: Record<string, unknown>;
@@ -398,6 +419,7 @@ export async function activate(
     readonly permissionMode: string;
     readonly startupMode: AgentStartupMode;
     readonly vaultInjectionMode: string;
+    readonly terminalAgentBridgeMode: TerminalBridgeMode;
   } => {
     const trusted = isWorkspaceTrusted();
     const koalityConfig = vscode.workspace?.getConfiguration("koality");
@@ -429,6 +451,18 @@ export async function activate(
     const vaultInjectionMode = VALID_VAULT_INJECTION_MODES.has(rawVaultInjectionMode)
       ? rawVaultInjectionMode
       : "in-memory";
+    // Terminal→agent bridge mode: forced "off" in untrusted workspaces (the
+    // feed is read-only, but terminal output is untrusted content that would
+    // flow into agent prompts; opting in is an explicit, trusted decision).
+    const rawTerminalBridgeMode =
+      normalizeNonEmptyString(options.terminalAgentBridgeMode) ??
+      readTrustedApplicationConfigString(koalityConfig, "terminalAgentBridge", trusted) ??
+      "off";
+    const terminalAgentBridgeMode: TerminalBridgeMode = VALID_TERMINAL_BRIDGE_MODES.has(
+      rawTerminalBridgeMode
+    )
+      ? (rawTerminalBridgeMode as TerminalBridgeMode)
+      : "off";
 
     let permissionMode = "ask";
     if (trusted) {
@@ -453,6 +487,7 @@ export async function activate(
       permissionMode,
       startupMode,
       vaultInjectionMode,
+      terminalAgentBridgeMode,
     };
   };
 
@@ -757,6 +792,11 @@ export async function activate(
         onLocalHudRequested: async () => {
           await vscode.commands.executeCommand("koality.probeLocalRuntime");
         },
+        onRunStagedCommand: async (command) => {
+          if (!disposed) {
+            await vscode.commands.executeCommand("koality.runStagedTerminalCommand", command);
+          }
+        },
       },
       { maxStreamChars: maxAssistantTurnChars }
     )
@@ -792,6 +832,49 @@ export async function activate(
   );
 
   chatViewProvider.setReasoningState(reasoningControls);
+
+  // --- Terminal→agent bridge (Slice 11) -------------------------------------
+  // Read-only terminal command feed, default OFF (`koality.terminalAgentBridge`).
+  // Registration is trust-gated: no subscription, no parsing, and no feed
+  // commands run in untrusted workspaces. The feed never executes anything.
+  let terminalBridge: TerminalAgentBridge | undefined;
+  const terminalMilestoneGate = new RateGate({
+    maxEvents: TERMINAL_MILESTONE_MAX_EVENTS,
+    windowMs: TERMINAL_MILESTONE_WINDOW_MS,
+  });
+  const handleTerminalCommandResult = (result: TerminalCommandResult): void => {
+    if (disposed || result.exitCode === 0) {
+      return;
+    }
+    const commandLabel =
+      typeof result.command === "string" && result.command.length > 0
+        ? result.command
+        : "unknown command";
+    if (terminalMilestoneGate.tryConsume()) {
+      chatViewProvider.postMilestone(
+        `terminal: ${commandLabel} exited ${result.exitCode}`
+      );
+    }
+  };
+  const reconcileTerminalBridge = (mode: TerminalBridgeMode): void => {
+    if (terminalBridge && (mode === "off" || !isWorkspaceTrusted())) {
+      terminalBridge.dispose();
+      terminalBridge = undefined;
+    }
+    if (!terminalBridge && mode !== "off" && isWorkspaceTrusted()) {
+      terminalBridge = new TerminalAgentBridge(vscode, {
+        mode,
+        onCommandResult: handleTerminalCommandResult,
+      });
+    }
+  };
+  if (initialConfig.terminalAgentBridgeMode !== "off") {
+    reconcileTerminalBridge(initialConfig.terminalAgentBridgeMode);
+  }
+  const lastTerminalResultInternal = (): TerminalCommandResult | undefined => {
+    const results = terminalBridge?.getResults() ?? [];
+    return results.length > 0 ? results[results.length - 1] : undefined;
+  };
 
   // Speculative overlay wiring: each agent turn streams its edit text into a
   // bounded overlay keyed by the turn token; the throttled background diff
@@ -1577,6 +1660,7 @@ export async function activate(
     currentPermissionMode = next.permissionMode;
     statusBar.updateAgentMode(next.startupMode);
     currentVaultInjectionMode = next.vaultInjectionMode;
+    reconcileTerminalBridge(next.terminalAgentBridgeMode);
 
     const binaryChanged = next.acpBinary !== currentAcpBinary;
     const nextResolvedStateDbPath = resolveStateDbPath(next.stateDbPath);
@@ -1983,6 +2067,7 @@ export async function activate(
       context,
       vscode.workspace.onDidGrantWorkspaceTrust(() => {
         handleRuntimeConfigChange();
+        reconcileTerminalBridge(readRuntimeConfig().terminalAgentBridgeMode);
         void executeAgentStartupFocus(vscode, readRuntimeConfig().startupMode).catch(
           () => undefined
         );
@@ -2652,6 +2737,122 @@ export async function activate(
     })
   );
 
+  // --- Terminal→agent feed commands (Slice 11) ------------------------------
+  // Explicit user invocation only: injects the latest bounded terminal result
+  // into the EXISTING prompt path (submitPrompt → onPromptSubmitted →
+  // submitPromptToAcp). Nothing is auto-sent, nothing is auto-run.
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.sendTerminalContextToAgent",
+      async (request?: unknown): Promise<boolean> => {
+        if (disposed) {
+          return false;
+        }
+        if (!isWorkspaceTrusted()) {
+          const notice =
+            "Workspace is not trusted; the terminal context feed is disabled.";
+          chatViewProvider.postMilestone(notice);
+          await vscode.window.showWarningMessage(notice);
+          return false;
+        }
+        const last = lastTerminalResultInternal();
+        if (!last) {
+          const notice =
+            "No terminal command results captured yet. Enable koality.terminalAgentBridge (\"native\" or \"all\") and run a command in a terminal with shell integration.";
+          chatViewProvider.postMilestone(notice);
+          await vscode.window.showInformationMessage(notice);
+          return false;
+        }
+        const explicitRequest = isPlainObject(request)
+          ? typeof (request as Record<string, unknown>).requestText === "string"
+            ? ((request as Record<string, unknown>).requestText as string)
+            : undefined
+          : undefined;
+        const promptPayload = buildTerminalContextPrompt(last, {
+          requestText: explicitRequest,
+        });
+        chatViewProvider.postMilestone(
+          `Sending last terminal result (${last.command ?? "unknown command"}, exit ${last.exitCode}) to the agent...`
+        );
+        await chatViewProvider.submitPrompt(promptPayload);
+        return true;
+      }
+    )
+  );
+
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.runStagedTerminalCommand",
+      async (
+        commandArg?: unknown
+      ): Promise<{ ran: boolean; mode: "native" | "clipboard" | "blocked" } | undefined> => {
+        if (disposed) {
+          return undefined;
+        }
+        const command =
+          typeof commandArg === "string" ? commandArg.trim().slice(0, MAX_STAGED_COMMAND_CHARS) : "";
+        if (command.length === 0) {
+          return undefined;
+        }
+        if (!isWorkspaceTrusted()) {
+          const notice =
+            "Workspace is not trusted; staged terminal commands are disabled.";
+          chatViewProvider.postMilestone(notice);
+          await vscode.window.showWarningMessage(notice);
+          return { ran: false, mode: "blocked" };
+        }
+        const destructiveReason = isDestructiveCommand(command)
+          ? describeDestructiveReason(command)
+          : undefined;
+        const shellIntegration = vscode.window.activeTerminal?.shellIntegration;
+        const canExecute =
+          !destructiveReason &&
+          typeof shellIntegration?.executeCommand === "function";
+        if (canExecute && shellIntegration?.executeCommand) {
+          // Explicit user invocation (Enter on a staged chip): the command was
+          // proposed by the agent but the human pressed the key. Destructive
+          // commands never reach this branch (denylist guard below).
+          shellIntegration.executeCommand(command);
+          chatViewProvider.postMilestone(
+            `Staged command sent to terminal: ${command}`
+          );
+          return { ran: true, mode: "native" };
+        }
+        // Degrade path: never auto-run; copy to clipboard + open a terminal so
+        // the user pastes manually. This staging UX is a convenience, NOT a
+        // security boundary.
+        const reason =
+          destructiveReason !== undefined
+            ? `auto-run blocked by the destructive-command guard (${destructiveReason})`
+            : "native shell integration unavailable";
+        let copied = false;
+        if (vscode.env?.clipboard) {
+          try {
+            await vscode.env.clipboard.writeText(command);
+            copied = true;
+          } catch {
+            copied = false;
+          }
+        }
+        let opened = false;
+        try {
+          await vscode.commands.executeCommand("workbench.action.terminal.new");
+          opened = true;
+        } catch {
+          opened = false;
+        }
+        chatViewProvider.postMilestone(
+          `Staged command NOT executed (${reason}).${
+            copied ? " Copied to clipboard" : " Clipboard unavailable; select the command in the chat"
+          }${opened ? " and opened a terminal for manual paste" : ""}. Staging is a convenience, not a security boundary.`
+        );
+        return { ran: false, mode: "clipboard" };
+      }
+    )
+  );
+
   if (enableSpokeDiscovery && isWorkspaceTrusted()) {
     void refreshWorktreesInternal().catch(() => undefined);
     void refreshSpokesInternal().catch(() => undefined);
@@ -2678,6 +2879,11 @@ export async function activate(
     worktreeDocumentService,
     streamingDiff,
     semanticMergePanel,
+    get terminalBridge(): TerminalAgentBridge | undefined {
+      return terminalBridge;
+    },
+    getTerminalResults: (): readonly TerminalCommandResult[] =>
+      terminalBridge?.getResults() ?? [],
     get agentHost(): HarnessAgentHostService | undefined {
       return agentHost;
     },

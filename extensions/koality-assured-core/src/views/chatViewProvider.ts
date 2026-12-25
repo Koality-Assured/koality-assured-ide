@@ -47,6 +47,8 @@ export interface ChatViewCallbacks {
   readonly onReasoningCommand?: (text: string) => void | Promise<void>;
   /** Local LLM HUD manual refresh (composer `/local` or header button). */
   readonly onLocalHudRequested?: () => void | Promise<void>;
+  /** Staged command explicitly run by the user (Enter on a staged chip). */
+  readonly onRunStagedCommand?: (command: string) => void | Promise<void>;
 }
 
 export interface ChatViewLimits {
@@ -701,6 +703,32 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       background: var(--vscode-button-secondaryBackground, #3a3d41);
       color: var(--vscode-button-secondaryForeground, #ffffff);
     }
+    .staged-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-height: 0;
+    }
+    .staged-row:empty + .staged-hint:empty {
+      display: none;
+    }
+    .staged-cmd {
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 11px;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding: 3px 8px;
+    }
+    .staged-dismiss {
+      padding: 3px 6px;
+      font-size: 11px;
+    }
+    .staged-hint {
+      font-size: 11px;
+      opacity: 0.8;
+    }
   </style>
 </head>
 <body>
@@ -729,6 +757,11 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
 
   <section aria-label="Local LLM HUD">
     <div id="local-hud" class="diff-summary" aria-live="off"></div>
+  </section>
+
+  <section aria-label="Staged terminal commands">
+    <div id="staged-row" class="staged-row" role="list" aria-label="Staged terminal commands (Tab to stage, Enter to run, Esc to dismiss)"></div>
+    <div id="staged-hint" class="staged-hint" aria-hidden="true"></div>
   </section>
 
   <form id="composer-form" class="composer">
@@ -779,7 +812,17 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       const effortSelect = document.getElementById("effort-select");
       const milestoneRegion = document.getElementById("status-milestones");
       const milestoneHint = document.querySelector(".milestone-hint");
+      const stagedRow = document.getElementById("staged-row");
+      const stagedHint = document.getElementById("staged-hint");
       const MAX_TRANSCRIPT_NODES = ${this.maxMessages};
+      const MAX_STAGED_COMMANDS = 3;
+      const MAX_STAGED_COMMAND_CHARS = 512;
+      const MAX_PROPOSED_COMMANDS = 8;
+      // Shell-ish fenced code blocks proposed by the agent (bounded scan).
+      const SHELL_LANGS = new Set(["", "bash", "sh", "shell", "zsh", "powershell", "pwsh", "ps1", "cmd", "bat"]);
+      const FENCE = new RegExp(String.fromCharCode(96, 96, 96) + "([A-Za-z0-9_-]*)\\r?\\n([\\\\s\\\\S]*?)" + String.fromCharCode(96, 96, 96), "g");
+      let proposedCommands = [];
+      let stagedCommands = [];
       const MAX_STREAM_CHARS = ${this.maxStreamChars};
       const STREAM_TRUNCATION_NOTICE = ${JSON.stringify(STREAM_TRUNCATION_NOTICE)};
       let streamTruncated = ${JSON.stringify(this.streamTruncated)};
@@ -842,8 +885,86 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
         });
       }
 
-      function pruneTranscriptNodes() {
-        if (!transcript) {
+      function extractProposedCommands(content) {
+        const found = [];
+        if (typeof content !== "string") {
+          return found;
+        }
+        FENCE.lastIndex = 0;
+        let match;
+        while ((match = FENCE.exec(content)) !== null && found.length < MAX_PROPOSED_COMMANDS) {
+          const lang = String(match[1] || "").toLowerCase();
+          if (!SHELL_LANGS.has(lang)) {
+            continue;
+          }
+          const body = String(match[2] || "").trim();
+          if (!body || body.length > MAX_STAGED_COMMAND_CHARS || body.indexOf("\\n") >= 0) {
+            continue;
+          }
+          if (found.indexOf(body) === -1) {
+            found.push(body);
+          }
+        }
+        return found;
+      }
+
+      function refreshProposedCommands(content, role) {
+        if (role !== "assistant") {
+          return;
+        }
+        proposedCommands = extractProposedCommands(content);
+        stagedCommands = stagedCommands.filter(function (cmd) {
+          return proposedCommands.indexOf(cmd) !== -1;
+        });
+        renderStagedRow();
+      }
+
+      function renderStagedRow() {
+        if (!stagedRow) {
+          return;
+        }
+        while (stagedRow.firstChild) {
+          stagedRow.removeChild(stagedRow.firstChild);
+        }
+        for (const command of stagedCommands) {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "staged-cmd";
+          chip.setAttribute("role", "listitem");
+          chip.title = "Enter: run this command (blocked for destructive commands). Esc: dismiss.";
+          chip.textContent = "$ " + command;
+          chip.addEventListener("click", function () {
+            runStagedCommand(command);
+          });
+          const dismiss = document.createElement("button");
+          dismiss.type = "button";
+          dismiss.className = "staged-dismiss";
+          dismiss.title = "Dismiss staged command";
+          dismiss.textContent = "\\u00d7";
+          dismiss.setAttribute("aria-label", "Dismiss staged command");
+          dismiss.addEventListener("click", function () {
+            stagedCommands = stagedCommands.filter(function (c) { return c !== command; });
+            renderStagedRow();
+          });
+          stagedRow.appendChild(chip);
+          stagedRow.appendChild(dismiss);
+        }
+        if (stagedHint) {
+          stagedHint.textContent = stagedCommands.length > 0
+            ? "Staged: Enter in the empty composer runs the first staged command; Esc dismisses. Auto-run is disabled for destructive commands."
+            : "";
+        }
+      }
+
+      function runStagedCommand(command) {
+        stagedCommands = stagedCommands.filter(function (c) { return c !== command; });
+        renderStagedRow();
+        if (vscode) {
+          vscode.postMessage({ type: "runStagedCommand", command: command });
+        }
+      }
+
+      function pruneTranscriptNodes() {        if (!transcript) {
           return;
         }
         if (typeof transcript.removeChild === "function") {
@@ -878,6 +999,35 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
       }
 
       if (form && input) {
+        input.addEventListener("keydown", function (event) {
+          const hasStaged = stagedCommands.length > 0;
+          if (event.key === "Tab" && hasStaged === false) {
+            const next = proposedCommands.find(function (cmd) {
+              return stagedCommands.indexOf(cmd) === -1;
+            });
+            if (next) {
+              event.preventDefault();
+              stagedCommands.push(next);
+              if (stagedCommands.length > MAX_STAGED_COMMANDS) {
+                stagedCommands = stagedCommands.slice(stagedCommands.length - MAX_STAGED_COMMANDS);
+              }
+              renderStagedRow();
+            }
+            return;
+          }
+          if (event.key === "Enter" && hasStaged && input.value.trim() === "" && !event.shiftKey) {
+            // Staged-command run: Enter on the empty composer runs the first
+            // staged command instead of submitting an empty prompt.
+            event.preventDefault();
+            runStagedCommand(stagedCommands[0]);
+            return;
+          }
+          if (event.key === "Escape" && hasStaged) {
+            event.preventDefault();
+            stagedCommands = [];
+            renderStagedRow();
+          }
+        });
         form.addEventListener("submit", function (event) {
           event.preventDefault();
           const text = input.value.trim();
@@ -957,6 +1107,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
         }
         if (msg.type === "message" && typeof msg.content === "string") {
           appendMessageNode(String(msg.role || "assistant"), msg.content);
+          refreshProposedCommands(msg.content, String(msg.role || "assistant"));
         } else if (msg.type === "replaceMessages" && Array.isArray(msg.messages) && transcript) {
           transcript.textContent = "";
           if (typeof transcript.removeChild === "function") {
@@ -978,6 +1129,12 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
             if (item && typeof item.content === "string") {
               appendMessageNode(String(item.role || "assistant"), item.content);
             }
+          }
+          const lastAssistant = boundedItems.filter(function (item) {
+            return item && String(item.role) === "assistant" && typeof item.content === "string";
+          }).pop();
+          if (lastAssistant) {
+            refreshProposedCommands(lastAssistant.content, "assistant");
           }
         } else if (msg.type === "milestone" && typeof msg.text === "string") {
           if (milestoneRegion) {
@@ -1054,7 +1211,7 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     if (!raw || typeof raw !== "object") {
       return;
     }
-    const msg = raw as { type?: unknown; text?: unknown; source?: unknown; value?: unknown };
+    const msg = raw as { type?: unknown; text?: unknown; source?: unknown; value?: unknown; command?: unknown };
     if (msg.type === "newSession") {
       if (this.callbacks.onNewSessionRequested) {
         await this.callbacks.onNewSessionRequested();
@@ -1096,6 +1253,13 @@ export class ChatViewProvider implements WebviewViewProvider, Disposable {
     if (msg.type === "localHudRequest") {
       if (this.callbacks.onLocalHudRequested) {
         await this.callbacks.onLocalHudRequested();
+      }
+      return;
+    }
+    if (msg.type === "runStagedCommand" && typeof msg.command === "string") {
+      const command = msg.command.trim().slice(0, 512);
+      if (command.length > 0 && this.callbacks.onRunStagedCommand) {
+        await this.callbacks.onRunStagedCommand(command);
       }
     }
   }
