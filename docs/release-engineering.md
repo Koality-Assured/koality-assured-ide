@@ -18,14 +18,18 @@ inputs**:
 | Job | Actually produces |
 | :-- | :-- |
 | `release-inputs` | Full battery (lint, markdownlint, typecheck, `build:ext`, 241+ tests); fail-closed tag↔`package.json`↔extension-manifest version check (`build/scripts/release-version.ts`); the built-in extension **VSIX** via pinned `@vscode/vsce`; a **CycloneDX SBOM** (`sbom.cdx.json`) of the npm dependency graph via pinned `@cyclonedx/cyclonedx-npm`; the deterministic **`release-manifest.json`** provenance artifact (`build/scripts/release-manifest.ts`: upstream pin from `build/upstream.json`, sorted patch list, versions, extension identity). |
-| `build-windows` | The deterministic **Inno Setup script** (`koality-assured-ide-<version>.iss`, rendered by `build/scripts/render-release-templates.ts`, no secrets inline) and the **Windows portable input bundle** zip (VSIX + README). This is an *input bundle*, not a runnable portable product. |
+| `build-windows` | The deterministic **Inno Setup script** (`koality-assured-ide-<version>.iss`, rendered by `build/scripts/render-release-templates.ts`, no secrets inline) and the **Windows portable input bundle** zip (VSIX + README + `release-manifest.json`, asserted by the workflow to contain exactly those three files). This is an *input bundle*, not a runnable portable product. |
 | `build-macos` | The **codesign entitlements** plist and the fail-closed **`notarize-dmg.sh`** scaffold (universal DMG staging = `darwin-arm64` + `darwin-x64` merged via `lipo`, which requires the product build). Configs only. |
 | `build-linux` | The fail-closed **`build-release-packages.sh`** wrapper driving the verified upstream gulp tasks at the `1.147.0` pin (`vscode-linux-{arch}-prepare/build-deb`, `vscode-linux-{arch}-prepare/build-rpm` — verified in `build/gulpfile.vscode.linux.ts`). Config only. |
-| `publish-release` | **`SHA256SUMS.txt`** (sorted, `sha256sum`-compatible, via `build/scripts/write-checksums.ts`) covering *every* uploaded artifact; a Cosign signature when configured; a **draft** GitHub Release (a human publishes). |
+| `publish-release` | **`SHA256SUMS.txt`** (sorted, `sha256sum`-compatible, via `build/scripts/write-checksums.ts`) covering *every* uploaded artifact **except `SHA256SUMS.txt` itself and its detached Cosign signature** — the checksum file cannot cover its own later-created signature, so the signature is authenticated independently by Cosign over the checksum file; a Cosign signature when configured; a **draft** GitHub Release (a human publishes). |
 
-The draft release uploads: VSIX, portable input bundle, rendered packaging
-configs, `sbom.cdx.json`, `release-manifest.json`, `SHA256SUMS.txt`
-(+ `.sig` when Cosign is configured).
+The draft release uploads: VSIX, portable input bundle (VSIX + README +
+`release-manifest.json`), rendered packaging configs, `sbom.cdx.json`,
+`release-manifest.json`, `SHA256SUMS.txt` (+ `.sig` when Cosign is
+configured). Coverage claim, precisely: `SHA256SUMS.txt` covers every
+uploaded artifact **except** `SHA256SUMS.txt` itself and `SHA256SUMS.txt.sig`;
+the signature is authenticated independently (Cosign signs the checksum
+file, and `write-checksums.ts` also excludes the `.sig` on re-runs).
 
 ## Supply-chain discipline
 

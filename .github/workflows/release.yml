@@ -9,7 +9,9 @@ name: Release
 # verifies the release INPUTS: the built-in extension VSIX, the deterministic
 # packaging configs (Inno Setup script, macOS notarization scaffold, Linux
 # deb/rpm wrapper), the CycloneDX SBOM, the release-provenance manifest, and
-# SHA256SUMS.txt over everything uploaded. Signing/notarization steps ship
+# SHA256SUMS.txt over every uploaded artifact EXCEPT the checksum file itself
+# and its detached Cosign signature (authenticated independently by Cosign).
+# Signing/notarization steps ship
 # configured-but-dormant and are gated on repository secrets:
 #   - Authenticode (Windows): WINDOWS_CERT_THUMBPRINT + WINDOWS_TIMESTAMP_URL
 #   - macOS codesign + notarization: APPLE_IDENTITY, APPLE_NOTARY_APPLE_ID,
@@ -131,17 +133,39 @@ jobs:
           node build/scripts/render-release-templates.ts --version "${VERSION}" --only inno-setup --out-dir build/release/windows --check-only
 
       - name: Assemble Windows portable input bundle (zip)
-        # INPUT BUNDLE (VSIX + README), not a runnable portable product: the
-        # portable PRODUCT payload requires the Code-OSS product build
-        # (residual, see docs/release-engineering.md).
+        # INPUT BUNDLE (VSIX + README + release-manifest.json), not a runnable
+        # portable product: the portable PRODUCT payload requires the Code-OSS
+        # product build (residual, see docs/release-engineering.md).
         shell: pwsh
         run: |
           $version = $env:GITHUB_REF_NAME.Substring(1)
           New-Item -ItemType Directory -Force -Path "dist/portable" | Out-Null
           Copy-Item "build/release/windows/PORTABLE-INPUTS-README.txt" "dist/portable/README.txt"
           Copy-Item "dist/koality-assured-core-*.vsix" "dist/portable/"
+          Copy-Item "dist/release-manifest.json" "dist/portable/"
           Compress-Archive -Path "dist/portable/*" -DestinationPath "dist/koality-assured-ide-$version-windows-portable-inputs.zip" -Force
-          Write-Host "::notice::Windows portable bundle contains the extension VSIX + README (release inputs only). ISCC installer compilation and Authenticode signing (WINDOWS_CERT_THUMBPRINT, WINDOWS_TIMESTAMP_URL) are dormant: they require the Code-OSS product build outside this repository."
+
+      - name: Assert portable bundle contents (exactly VSIX + README + manifest)
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = "dist/koality-assured-ide-$version-windows-portable-inputs.zip"
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $names = @($zip.Entries | ForEach-Object { $_.FullName }) | Sort-Object
+            $expected = @(
+              "README.txt",
+              "release-manifest.json",
+              (Get-ChildItem "dist/portable/koality-assured-core-*.vsix").Name
+            ) | Sort-Object
+            if (($names -join "`n") -ne ($expected -join "`n")) {
+              throw "portable bundle contents mismatch; got [$($names -join ', ')], expected [$($expected -join ', ')]"
+            }
+          } finally {
+            $zip.Dispose()
+          }
+          Write-Host "::notice::Windows portable bundle verified: exactly the extension VSIX + README + release-manifest.json (release inputs only). ISCC installer compilation and Authenticode signing (WINDOWS_CERT_THUMBPRINT, WINDOWS_TIMESTAMP_URL) are dormant: they require the Code-OSS product build outside this repository."
 
       - name: Upload Windows release inputs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -282,7 +306,9 @@ jobs:
       - name: Re-verify version stamp before publishing (fail closed)
         run: node build/scripts/release-version.ts --tag "${GITHUB_REF_NAME}" --check-only
 
-      - name: Write SHA256SUMS.txt over all uploadable artifacts
+      - name: Write SHA256SUMS.txt (covers every artifact EXCEPT the checksum
+          file itself and its detached Cosign signature, which is authenticated
+          independently)
         run: node build/scripts/write-checksums.ts --input-dir upload-dir --output upload-dir/SHA256SUMS.txt
 
       - name: Verify SHA256SUMS.txt (--check-only)
@@ -324,16 +350,19 @@ jobs:
           - `koality-assured-core-<version>.vsix` — built-in Koality Harness
             system extension (from `extensions/koality-assured-core`).
           - `koality-assured-ide-<version>-windows-portable-inputs.zip` —
-            Windows portable INPUT bundle (VSIX + README; not a runnable
-            product; see docs/release-engineering.md).
+            Windows portable INPUT bundle (VSIX + README +
+            release-manifest.json; not a runnable product; see
+            docs/release-engineering.md).
           - Rendered packaging configs: Windows Inno Setup script, macOS
             entitlements + dormant notarization script, Linux deb/rpm wrapper.
           - `sbom.cdx.json` — CycloneDX SBOM of the npm dependency graph.
           - `release-manifest.json` — provenance inputs (upstream pin, patch
             list, versions).
           - `SHA256SUMS.txt` — sha256sum-compatible checksums covering every
-            uploaded artifact (Cosign-signed at SHA256SUMS.txt.sig when the
-            COSIGN_PRIVATE_KEY secret is configured).
+            uploaded artifact EXCEPT `SHA256SUMS.txt` itself and its detached
+            Cosign signature `SHA256SUMS.txt.sig` (when the
+            COSIGN_PRIVATE_KEY secret is configured), which is authenticated
+            independently by Cosign over the checksum file.
 
           Full desktop installers (Inno Setup, notarized DMG, AppImage) are
           dormant: they require the Code-OSS product build in the

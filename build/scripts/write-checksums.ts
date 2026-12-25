@@ -191,8 +191,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(currentFil
       process.exit(1);
     }
   } else {
+    // The checksums file and its detached Cosign signature
+    // (<checksums>.sig, created AFTER checksumming) can never be covered by
+    // the file itself; both are excluded so re-runs stay stable.
+    const signatureName = `${fileName}.sig`;
     const entries = computeChecksumEntries(options.inputDir, [
-      ...listChecksumInputs(options.inputDir).filter((relative) => relative !== fileName),
+      ...listChecksumInputs(options.inputDir).filter(
+        (relative) => relative !== fileName && relative !== signatureName
+      ),
     ]);
     const content = renderChecksumsFile(entries);
     if (options.dryRun) {

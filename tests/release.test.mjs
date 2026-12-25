@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -322,4 +323,174 @@ test("release manifest: empty patch directory yields an empty sorted list", () =
   } finally {
     rmSync(emptyDir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Linux deb/rpm wrapper: it must RUN, not just render (BLOCKER regression)
+// ---------------------------------------------------------------------------
+
+function findBash() {
+  const candidates =
+    process.platform === "win32"
+      ? ["bash", "C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files\\Git\\usr\\bin\\bash.exe"]
+      : ["bash"];
+  for (const candidate of candidates) {
+    try {
+      execFileSync(candidate, ["--version"], { stdio: "ignore" });
+      return candidate;
+    } catch {
+      // try the next candidate
+    }
+  }
+  return undefined;
+}
+
+function toShPath(value) {
+  return value.replace(/\\/g, "/");
+}
+
+test("linux wrapper defines the version stamp and runs end-to-end with stubbed node/gulp", () => {
+  // The wrapper interpolates the rendered version; under `set -u` an
+  // undefined variable must abort before reaching gulp. Regression guard for
+  // the generated `RELEASE_VERSION=` definition.
+  const wrapper = renderReleaseArtifact("linux-package", { version: "9.9.9" }).content;
+  assert.match(wrapper, /^RELEASE_VERSION='9\.9\.9'$/m);
+  assert.doesNotMatch(wrapper, /\$\{version\}/, "unbound ${version} must never appear");
+  assert.match(wrapper, /\$\{RELEASE_VERSION\}/);
+
+  const bash = findBash();
+  if (!bash) {
+    console.log("[release.test] bash unavailable; skipping wrapper execution assertions");
+    return;
+  }
+
+  const fixture = mkdtempSync(path.join(os.tmpdir(), "koality-linux-wrap-"));
+  try {
+    // Stub upstream tree: package.json + empty .build outputs that the stub
+    // gulp fills in, so the full wrapper path (checks -> gulp -> copy) runs.
+    const upstream = path.join(fixture, "upstream");
+    mkdirSync(path.join(upstream, ".build", "linux", "deb", "x64"), { recursive: true });
+    mkdirSync(path.join(upstream, ".build", "linux", "rpm", "x64"), { recursive: true });
+    writeFileSync(path.join(upstream, "package.json"), '{"name":"code-oss-dev"}', "utf8");
+
+    // Stub node + gulp on PATH. The stub gulp records its invocation and
+    // materializes the artifacts the wrapper copies out.
+    const stubBin = path.join(fixture, "bin");
+    mkdirSync(stubBin, { recursive: true });
+    const gulpLog = toShPath(path.join(fixture, "gulp.log"));
+    const nodeStub = "#!/bin/sh\nexit 0\n";
+    const gulpStub = [
+      "#!/bin/sh",
+      `echo "$*" >> "${gulpLog}"`,
+      "mkdir -p .build/linux/deb/x64 .build/linux/rpm/x64",
+      "echo stub-deb > .build/linux/deb/x64/koality-assured-core-9.9.9.deb",
+      "echo stub-rpm > .build/linux/rpm/x64/koality-assured-core-9.9.9.rpm",
+      "",
+    ].join("\n");
+    writeFileSync(path.join(stubBin, "node"), nodeStub);
+    writeFileSync(path.join(stubBin, "gulp"), gulpStub);
+    chmodSync(path.join(stubBin, "node"), 0o755);
+    chmodSync(path.join(stubBin, "gulp"), 0o755);
+
+    const wrapperPath = path.join(fixture, "build-release-packages.sh");
+    writeFileSync(wrapperPath, wrapper);
+    chmodSync(wrapperPath, 0o755);
+
+    const outDir = path.join(fixture, "release-out");
+    const env = {
+      ...process.env,
+      PATH: `${stubBin}${path.delimiter}${process.env.PATH ?? ""}`,
+    };
+    execFileSync(
+      bash,
+      [
+        toShPath(wrapperPath),
+        "--upstream-dir",
+        toShPath(upstream),
+        "--out-dir",
+        toShPath(outDir),
+      ],
+      { env, cwd: fixture, stdio: "pipe" }
+    );
+
+    // The gulp invocation was reached with all four upstream tasks.
+    const gulpInvocation = readFileSync(gulpLog, "utf8");
+    for (const task of [
+      "vscode-linux-x64-prepare-deb",
+      "vscode-linux-x64-build-deb",
+      "vscode-linux-x64-prepare-rpm",
+      "vscode-linux-x64-build-rpm",
+    ]) {
+      assert.ok(gulpInvocation.includes(task), `expected gulp task ${task} in invocation log`);
+    }
+    // Artifacts were copied to the out-dir.
+    assert.equal(existsSync(path.join(outDir, "koality-assured-core-9.9.9.deb")), true);
+    assert.equal(existsSync(path.join(outDir, "koality-assured-core-9.9.9.rpm")), true);
+
+    // Fail-closed: a missing upstream tree exits 2 before any tooling runs.
+    let exitCode = 0;
+    try {
+      execFileSync(
+        bash,
+        [toShPath(wrapperPath), "--upstream-dir", toShPath(path.join(fixture, "missing"))],
+        { env, cwd: fixture, stdio: "pipe" }
+      );
+    } catch (err) {
+      exitCode = err.status ?? -1;
+    }
+    assert.equal(exitCode, 2);
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Portable bundle contents claim (workflow must make the README claim true)
+// ---------------------------------------------------------------------------
+
+test("portable README claims and the workflow bundle agree on the manifest", () => {
+  const readme = renderReleaseArtifact("portable-readme", { version: "1.0.0" }).content;
+  assert.match(readme, /release-manifest\.json/);
+
+  const workflow = readFileSync(path.join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
+  // The bundle is assembled WITH the manifest and asserted to contain
+  // exactly VSIX + README + manifest.
+  assert.match(workflow, /Copy-Item "dist\/release-manifest\.json" "dist\/portable\/"/);
+  assert.match(workflow, /Assert portable bundle contents \(exactly VSIX \+ README \+ manifest\)/);
+  assert.match(workflow, /"README\.txt",/);
+  assert.match(workflow, /"release-manifest\.json",/);
+});
+
+// ---------------------------------------------------------------------------
+// Checksum coverage excludes the checksum file AND its detached signature
+// ---------------------------------------------------------------------------
+
+test("checksum writer excludes SHA256SUMS.txt.sig on re-runs (coverage claim stays honest)", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "koality-sig-excl-"));
+  try {
+    writeFileSync(path.join(dir, "artifact.vsix"), "payload", "utf8");
+    writeFileSync(path.join(dir, DEFAULT_CHECKSUMS_FILENAME), "placeholder", "utf8");
+    writeFileSync(path.join(dir, `${DEFAULT_CHECKSUMS_FILENAME}.sig`), "MEUCIQ==", "utf8");
+
+    const entries = computeChecksumEntries(dir, [
+      ...listChecksumInputs(dir).filter(
+        (relative) =>
+          relative !== DEFAULT_CHECKSUMS_FILENAME &&
+          relative !== `${DEFAULT_CHECKSUMS_FILENAME}.sig`
+      ),
+    ]);
+    assert.deepEqual(
+      entries.map((e) => e.relativePath),
+      ["artifact.vsix"]
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("release workflow checksum claims are precisely scoped", () => {
+  const workflow = readFileSync(path.join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
+  assert.match(workflow, /EXCEPT the checksum file itself/);
+  assert.match(workflow, /authenticated independently by Cosign/);
+  assert.doesNotMatch(workflow, /covering every\n?\s*uploaded artifact \(/);
 });

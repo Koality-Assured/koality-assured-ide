@@ -12,6 +12,8 @@ import type { VscodeApi, WorkspaceState } from "../vscodeApi.ts";
  *  - the remote JSON is parsed defensively: strict size cap, bounded
  *    timeout, type-checked fields, https-only release URLs, and zero code
  *    paths derived from response data;
+ *  - redirects are refused (the endpoint is a fixed, configured URL; the
+ *    redirect target is never fetched);
  *  - a minimum check interval floor prevents polling loops; the automatic
  *    path never re-checks faster than MIN_CHECK_INTERVAL_MS.
  */
@@ -33,7 +35,7 @@ export const UPDATE_STATE_LAST_ATTEMPT_KEY = "koality.update.lastAttemptAt";
 
 export type FetchLike = (
   url: string,
-  init?: { signal?: AbortSignal; headers?: Record<string, string> }
+  init?: { signal?: AbortSignal; headers?: Record<string, string>; redirect?: "manual" }
 ) => Promise<Response>;
 
 // --- Defensive JSON helpers -------------------------------------------------
@@ -266,12 +268,28 @@ export async function fetchLatestRelease(
   try {
     let response: Response;
     try {
+      // `redirect: "manual"`: the update endpoint is a fixed, configured URL;
+      // redirects are NOT part of the contract. Any redirect is refused and
+      // degraded (Slice 10 local-probe lesson) — the redirect target is never
+      // fetched.
       response = await fetchImpl(endpoint, {
         signal: controller.signal,
         headers: { Accept: "application/vnd.github+json" },
+        redirect: "manual",
       });
     } catch {
       return { ok: false, reason: "network-error-or-timeout" };
+    }
+    // Redirect refusal: same-host or cross-host, a 3xx (or an opaque-redirect
+    // response from environments where manual redirects are synthesized) is a
+    // contract violation, never followed.
+    const responseType = (response as { type?: unknown }).type;
+    if (
+      response.redirected === true ||
+      (response.status >= 300 && response.status < 400) ||
+      responseType === "opaqueredirect"
+    ) {
+      return { ok: false, reason: "redirect-refused" };
     }
     if (!response.ok) {
       return { ok: false, reason: `http-${response.status}` };
@@ -475,12 +493,21 @@ export async function runUpdateCheck(deps: UpdateCheckDeps): Promise<UpdateCheck
 
   // (g) Information-only notification. NO auto-download, NO auto-install;
   // the only action opens the release page (explicit user action).
+  //
+  // The result-display path is also inside the "throws nothing" contract: a
+  // rejecting notification (host UI disposed/unavailable) degrades to a
+  // silent no-op while the check outcome is still recorded and returned.
   const message =
     `Koality Assured IDE v${latest.raw} is available (current v${current.raw}). ` +
     "Automatic download and install are disabled; updating is an explicit user action.";
-  const choice = await deps.vscode.window.showInformationMessage(message, "Open Release Page");
-  if (choice === "Open Release Page") {
-    await openReleasePage(deps.vscode, fetched.release.htmlUrl);
+  try {
+    const choice = await deps.vscode.window.showInformationMessage(message, "Open Release Page");
+    if (choice === "Open Release Page") {
+      await openReleasePage(deps.vscode, fetched.release.htmlUrl);
+    }
+  } catch {
+    // Information-only contract: never let a UI failure reject the command
+    // or surface as an unhandled rejection.
   }
   return { kind: "notification", version: latest.raw, htmlUrl: fetched.release.htmlUrl };
 }

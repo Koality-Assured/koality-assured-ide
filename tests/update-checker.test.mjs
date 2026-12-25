@@ -205,6 +205,64 @@ test("fetchLatestRelease: newer/equal/older and failure modes with mock fetch", 
   // Endpoint policy is enforced before any network call
   const badEndpoint = await fetchLatestRelease(async () => jsonResponse(GOOD_LATEST), "http://evil.example.com/latest");
   assert.deepEqual(badEndpoint, { ok: false, reason: "endpoint-http-non-loopback" });
+
+  // Redirects are refused (fetch is invoked with redirect: "manual"): the
+  // fixed configured endpoint is the whole contract; a redirect target is
+  // NEVER fetched — same-host or cross-host alike.
+  const redirectCalls = [];
+  const redirectTargetFetched = (url) => {
+    redirectCalls.push(url);
+    return url === DEFAULT_UPDATE_ENDPOINT
+      ? Promise.resolve({
+          ok: false,
+          status: 302,
+          redirected: true,
+          type: "basic",
+          body: null,
+          text: async () => "",
+        })
+      : Promise.reject(new Error(`redirect target fetched: ${url}`));
+  };
+  const sameHost = await fetchLatestRelease(redirectTargetFetched, DEFAULT_UPDATE_ENDPOINT);
+  assert.deepEqual(sameHost, { ok: false, reason: "redirect-refused" });
+  assert.deepEqual(redirectCalls, [DEFAULT_UPDATE_ENDPOINT]);
+});
+
+test("cross-host redirects are refused and never followed", async () => {
+  const endpoint = "https://updates.example.com/releases/latest";
+  const calls = [];
+  const result = await fetchLatestRelease(
+    (url, init) => {
+      calls.push({ url, redirect: init?.redirect });
+      return Promise.resolve({
+        ok: false,
+        status: 301,
+        redirected: true,
+        type: "basic",
+        body: null,
+        text: async () => "",
+      });
+    },
+    endpoint
+  );
+  assert.deepEqual(result, { ok: false, reason: "redirect-refused" });
+  // Exactly one call, to the configured endpoint, with redirect: "manual".
+  assert.deepEqual(calls, [{ url: endpoint, redirect: "manual" }]);
+});
+
+test("opaqueredirect responses (synthesized manual redirects) are refused", async () => {
+  const result = await fetchLatestRelease(
+    async () => ({
+      ok: false,
+      status: 0,
+      redirected: false,
+      type: "opaqueredirect",
+      body: null,
+      text: async () => "",
+    }),
+    DEFAULT_UPDATE_ENDPOINT
+  );
+  assert.deepEqual(result, { ok: false, reason: "redirect-refused" });
 });
 
 test("MAX_RESPONSE_BYTES and timeout defaults are bounded", () => {
@@ -362,6 +420,29 @@ test("notification is information-only and never fires for equal/older releases"
   const clicked = createMockVscodeForUpdate({ infoChoice: "Open Release Page" });
   await runUpdateCheck({ ...deps, vscode: clicked.api });
   assert.deepEqual(clicked.openedUrls, ["https://github.com/a/b/releases/tag/v9.9.9"]);
+});
+
+test("rejecting notification host degrades to a resolved outcome (throws-nothing contract)", async () => {
+  const rejectingApi = createMockVscodeForUpdate().api;
+  rejectingApi.window.showInformationMessage = async () => {
+    throw new Error("UI disposed");
+  };
+  const outcome = await runUpdateCheck({ ...baseDeps().deps, vscode: rejectingApi, manual: true });
+  // The update WAS found; the display failure must not reject the command.
+  assert.equal(outcome.kind, "notification");
+  assert.equal(outcome.version, "9.9.9");
+});
+
+test("rejecting openExternal after user click also degrades (result still recorded)", async () => {
+  const clicked = createMockVscodeForUpdate({ infoChoice: "Open Release Page" });
+  clicked.api.env.openExternal = async () => {
+    throw new Error("browser launch failed");
+  };
+  const outcome = await runUpdateCheck({ ...baseDeps().deps, vscode: clicked.api, manual: true });
+  assert.equal(outcome.kind, "notification");
+  assert.equal(outcome.version, "9.9.9");
+  // The failure surfaced as a bounded warning (never a rejection).
+  assert.equal(clicked.warningMessages.length, 1);
 });
 
 test("unknown current version, bad endpoint, and malformed responses fail safe", async () => {
