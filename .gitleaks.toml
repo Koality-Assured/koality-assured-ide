@@ -1,0 +1,24 @@
+# Gitleaks configuration for koality-assured-ide.
+#
+# Extends the default rule set. The only exception is a narrow allowlist for
+# synthetic credential-shaped fixture values in the unit tests: they are
+# hand-written, obviously fake strings (e.g. "sk-ambient-secret-123456",
+# "sk-vault-injected-secret-98765", "sk-vault-child-env-secret-246810") used to
+# exercise credential injection, redaction, and ambient-secret scrubbing in
+# tests/vault.test.mjs. They are NOT real secrets. The allowlist is scoped to
+# that single test file so a genuine secret anywhere else is still reported.
+#
+# Note: gitleaks scans full commit history (CI uses fetch-depth: 0), so inline
+# `gitleaks:allow` comments on current lines cannot silence findings from
+# older commits whose blobs lack them; a path-scoped allowlist covers every
+# commit deterministically.
+title = "koality-assured-ide gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic fake credentials in tests/vault.test.mjs unit fixtures (not real secrets)"
+paths = [
+  '''(^|[\\/])tests[\\/]vault\.test\.mjs$''',
+]

@@ -20,11 +20,12 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Koality Harness ACP execution, state database overrides, and automated permission policies are restricted in untrusted workspaces.",
+      "description": "Koality Harness ACP execution, state database overrides, automated permission policies, and vault credential operations are restricted in untrusted workspaces.",
       "restrictedConfigurations": [
         "koality.harnessBinaryPath",
         "koality.stateDbPath",
-        "koality.permissionMode"
+        "koality.permissionMode",
+        "koality.vaultInjectionMode"
       ]
     }
   },
@@ -53,7 +54,12 @@
         {
           "id": "koality.worktreeView",
           "type": "tree",
-          "name": "Worktrees & Claims"
+          "name": "Workspaces & Agent Claims"
+        },
+        {
+          "id": "koality.vaultView",
+          "type": "tree",
+          "name": "Secrets & Credentials"
         }
       ]
     },
@@ -79,6 +85,18 @@
         "title": "Koality: Refresh Worktrees & Claims"
       },
       {
+        "command": "koality.openWorktreeFile",
+        "title": "Koality: Open Worktree File (Read-Only Virtual Document)"
+      },
+      {
+        "command": "koality.spawnAgentTask",
+        "title": "Koality: Spawn Agent Task Worktree"
+      },
+      {
+        "command": "koality.openSemanticMerge",
+        "title": "Koality: Open Semantic Merge Canvas (Base/Ours/Theirs/Resolution)"
+      },
+      {
         "command": "koality.cancelTurn",
         "title": "Koality: Cancel Active Agent Turn"
       },
@@ -93,6 +111,26 @@
       {
         "command": "koality.closeSession",
         "title": "Koality: Close Active Session"
+      },
+      {
+        "command": "koality.vaultRefresh",
+        "title": "Koality: Refresh Vault Credential Status"
+      },
+      {
+        "command": "koality.vaultSignIn",
+        "title": "Koality: Sign In to Provider Vault"
+      },
+      {
+        "command": "koality.sendTerminalContextToAgent",
+        "title": "Koality: Send Last Terminal Result to Agent (Read-Only Feed)"
+      },
+      {
+        "command": "koality.runStagedTerminalCommand",
+        "title": "Koality: Run Staged Terminal Command (Destructive Commands Blocked From Auto-Run)"
+      },
+      {
+        "command": "koality.checkForUpdates",
+        "title": "Koality: Check for Updates Now (Information-Only)"
       }
     ],
     "configuration": {
@@ -128,6 +166,50 @@
           "scope": "application",
           "restricted": true,
           "description": "Execution permission policy for agent tool invocations."
+        },
+        "koality.startupMode": {
+          "type": "string",
+          "enum": [
+            "agent",
+            "editor"
+          ],
+          "default": "agent",
+          "description": "Workbench surface emphasized on activation: \"agent\" reveals the Koality Harness view and focuses Agent Chat, \"editor\" keeps the default editor layout."
+        },
+        "koality.vaultInjectionMode": {
+          "type": "string",
+          "enum": [
+            "off",
+            "in-memory",
+            "cli-exec"
+          ],
+          "default": "in-memory",
+          "scope": "application",
+          "restricted": true,
+          "description": "How provider credentials reach child processes: \"in-memory\" merges vault-held tokens into the scrubbed child environment, \"cli-exec\" delegates injection to the harness CLI exec wrapper, \"off\" disables injection."
+        },
+        "koality.terminalAgentBridge": {
+          "type": "string",
+          "enum": [
+            "off",
+            "native",
+            "all"
+          ],
+          "default": "off",
+          "scope": "application",
+          "description": "Read-only terminal-to-agent context feed (Slice 11): \"native\" uses Code-OSS shell integration events, \"all\" additionally parses OSC 133 markers from raw terminal data of terminals without shell integration, \"off\" disables the feed. Security story: the feed never executes or spawns anything; it only reports completed commands with bounded excerpts, and untrusted content must be escaped before rendering. Default off: enabling routes untrusted terminal output into agent prompts, so it is an explicit opt-in and is forced off in untrusted workspaces."
+        },
+        "koality.updateCheckEnabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Automatic, information-only update check (Slice 12), default off: enabling it is an explicit opt-in. When a newer release is published it surfaces a notification whose only action opens the release page; nothing is ever downloaded or installed automatically, and automatic checks are rate-floored to at most one per 24 hours."
+        },
+        "koality.updateEndpoint": {
+          "type": "string",
+          "default": "https://api.github.com/repos/Koality-Assured/koality-assured-ide/releases/latest",
+          "scope": "application",
+          "description": "Update-check endpoint returning a GitHub Releases \"latest\" JSON document (Slice 12). Policy: https:// endpoints are always allowed; plain http:// is only allowed for loopback hosts (air-gapped mirrors). The endpoint owner can be changed, but the response must be a stable-release document with a v-prefixed semver tag_name and an https html_url."
         }
       }
     }

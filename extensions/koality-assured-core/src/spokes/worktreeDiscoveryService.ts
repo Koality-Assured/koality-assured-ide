@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
@@ -18,6 +18,10 @@ const execFileAsync = promisify(execFile);
 
 const DEFAULT_STALE_THRESHOLD_HOURS = 24;
 const MAX_CLI_BUFFER_BYTES = 4 * 1024 * 1024;
+const MAX_CLAIM_FILE_BYTES = 256 * 1024;
+const MAX_AREAS_PER_CLAIM = 64;
+const MAX_AREA_LENGTH = 512;
+const AREA_TRUNCATION_MARKER = "...[truncated]";
 
 export interface WorktreeDiscoveryServiceOptions {
   readonly gitBinaryPath?: string;
@@ -58,23 +62,66 @@ function stripBranchRefPrefix(branch: string): string {
   return branch.startsWith("refs/heads/") ? branch.slice("refs/heads/".length) : branch;
 }
 
+function truncateArea(area: string): string {
+  if (area.length <= MAX_AREA_LENGTH) {
+    return area;
+  }
+  return `${area.slice(0, MAX_AREA_LENGTH - AREA_TRUNCATION_MARKER.length)}${AREA_TRUNCATION_MARKER}`;
+}
+
+/**
+ * Reads a claim source with the shared size cap. The stat-then-read
+ * sequence has a benign race: a file that grows between stat and read is
+ * still caught by the post-read size re-check below, so no unbounded
+ * content is ever parsed.
+ */
+async function readBoundedClaimJson(
+  filePath: string,
+  label: string,
+  warnings: string[],
+): Promise<string | undefined> {
+  try {
+    const info = await stat(filePath);
+    if (info.size > MAX_CLAIM_FILE_BYTES) {
+      warnings.push(
+        `Oversized ${label} (${info.size} bytes exceeds the ${MAX_CLAIM_FILE_BYTES} byte limit); skipped.`,
+      );
+      return undefined;
+    }
+    const text = await readFile(filePath, "utf8");
+    if (Buffer.byteLength(text, "utf8") > MAX_CLAIM_FILE_BYTES) {
+      warnings.push(
+        `Oversized ${label} (grew between stat and read beyond the ${MAX_CLAIM_FILE_BYTES} byte limit); skipped.`,
+      );
+      return undefined;
+    }
+    return text;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    warnings.push(`Corrupted ${label}: ${msg}`);
+    return undefined;
+  }
+}
+
 function parseAreasField(raw: Record<string, unknown>): readonly string[] {
+  let areas: string[];
   if (Array.isArray(raw.areas)) {
-    return raw.areas
+    areas = raw.areas
       .filter((item): item is string => typeof item === "string")
-      .map((item) => item.trim())
+      .map((item) => truncateArea(item.trim()))
       .filter((item) => item.length > 0);
-  }
-  if (typeof raw.areas === "string" && raw.areas.trim().length > 0) {
-    return raw.areas
+  } else if (typeof raw.areas === "string" && raw.areas.trim().length > 0) {
+    areas = raw.areas
       .split(",")
-      .map((item) => item.trim())
+      .map((item) => truncateArea(item.trim()))
       .filter((item) => item.length > 0);
+  } else if (typeof raw.area === "string" && raw.area.trim().length > 0) {
+    areas = [truncateArea(raw.area.trim())];
+  } else {
+    return [];
   }
-  if (typeof raw.area === "string" && raw.area.trim().length > 0) {
-    return [raw.area.trim()];
-  }
-  return [];
+  // Cap the number of areas per claim; oversized claims ignore the rest.
+  return areas.slice(0, MAX_AREAS_PER_CLAIM);
 }
 
 function canonicalizeForCompare(targetPath: string): string {
@@ -408,6 +455,7 @@ export class WorktreeDiscoveryService {
             status: claim.isStale ? "stale" : "active",
             ...(claim.isStale ? { isStale: true } : {}),
             ...(claim.staleReason ? { staleReason: claim.staleReason } : {}),
+            ...(claim.ageHuman ? { ageHuman: claim.ageHuman } : {}),
           });
         }
       }
@@ -591,6 +639,9 @@ export class WorktreeDiscoveryService {
       addClaimDir(path.join(gitCommonDir, "worktree-claims"));
     }
     addClaimDir(path.join(workspaceRoot, ".git", "worktree-claims"));
+    // Mirrors harness-cli git.LoadClaims: claim manifests also live next to
+    // the isolated worktrees under scratch/worktrees/<slug>.claim.json.
+    addClaimDir(path.join(workspaceRoot, "scratch", "worktrees"));
 
     for (const dir of claimDirs) {
       if (isUncPath(dir) || !existsSync(dir)) {
@@ -598,7 +649,11 @@ export class WorktreeDiscoveryService {
       }
       let entries: string[];
       try {
-        entries = (await readdir(dir)).filter((name) => name.endsWith(".json")).sort();
+        const dirents = await readdir(dir, { withFileTypes: true });
+        entries = dirents
+          .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+          .map((entry) => entry.name)
+          .sort();
       } catch {
         continue;
       }
@@ -608,8 +663,11 @@ export class WorktreeDiscoveryService {
         const slugCandidate = fileName.endsWith(".claim.json")
           ? fileName.slice(0, -".claim.json".length)
           : fileName.slice(0, -".json".length);
+        const text = await readBoundedClaimJson(filePath, `claim file '${fileName}'`, warnings);
+        if (text === undefined) {
+          continue;
+        }
         try {
-          const text = await readFile(filePath, "utf8");
           const parsed = JSON.parse(text) as unknown;
           if (!isPlainObject(parsed)) {
             warnings.push(`Invalid claim file structure in ${fileName}`);
@@ -652,8 +710,15 @@ export class WorktreeDiscoveryService {
       if (isUncPath(manifestPath) || !existsSync(manifestPath)) {
         continue;
       }
+      const text = await readBoundedClaimJson(
+        manifestPath,
+        `claims file '${path.basename(manifestPath)}'`,
+        warnings,
+      );
+      if (text === undefined) {
+        continue;
+      }
       try {
-        const text = await readFile(manifestPath, "utf8");
         const parsed = JSON.parse(text) as unknown;
         const items: unknown[] = Array.isArray(parsed)
           ? parsed

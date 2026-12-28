@@ -205,7 +205,12 @@ test("koality-assured-core package.json manifest matches requirements", () => {
       { id: "koality.chatView", type: "webview" },
       { id: "koality.spokeHubView", type: "tree" },
       { id: "koality.worktreeView", type: "tree" },
+      { id: "koality.vaultView", type: "tree" },
     ]
+  );
+  assert.equal(
+    views.find((v) => v.id === "koality.worktreeView")?.name,
+    "Workspaces & Agent Claims"
   );
 
   const commands = manifest.contributes?.commands ?? [];
@@ -217,10 +222,18 @@ test("koality-assured-core package.json manifest matches requirements", () => {
       "koality.syncBaseline",
       "koality.compactSession",
       "koality.refreshWorktrees",
+      "koality.openWorktreeFile",
+      "koality.spawnAgentTask",
+      "koality.openSemanticMerge",
       "koality.cancelTurn",
       "koality.switchSession",
       "koality.newSession",
       "koality.closeSession",
+      "koality.vaultRefresh",
+      "koality.vaultSignIn",
+      "koality.sendTerminalContextToAgent",
+      "koality.runStagedTerminalCommand",
+      "koality.checkForUpdates",
     ]
   );
 
@@ -236,12 +249,38 @@ test("koality-assured-core package.json manifest matches requirements", () => {
   assert.equal(configProps["koality.permissionMode"]?.default, "ask");
   assert.equal(configProps["koality.permissionMode"]?.scope, "application");
   assert.equal(configProps["koality.permissionMode"]?.restricted, true);
+  assert.deepEqual(configProps["koality.startupMode"]?.enum, ["agent", "editor"]);
+  assert.equal(configProps["koality.startupMode"]?.default, "agent");
+  assert.deepEqual(configProps["koality.vaultInjectionMode"]?.enum, [
+    "off",
+    "in-memory",
+    "cli-exec",
+  ]);
+  assert.equal(configProps["koality.vaultInjectionMode"]?.default, "in-memory");
+  assert.equal(configProps["koality.vaultInjectionMode"]?.scope, "application");
+  assert.equal(configProps["koality.vaultInjectionMode"]?.restricted, true);
+  assert.deepEqual(configProps["koality.terminalAgentBridge"]?.enum, ["off", "native", "all"]);
+  assert.equal(configProps["koality.terminalAgentBridge"]?.default, "off");
+  assert.equal(configProps["koality.terminalAgentBridge"]?.scope, "application");
+  assert.equal(configProps["koality.terminalAgentBridge"]?.restricted, undefined);
+
+  // Slice 12: information-only updater knobs (explicit opt-in, default off).
+  assert.equal(configProps["koality.updateCheckEnabled"]?.type, "boolean");
+  assert.equal(configProps["koality.updateCheckEnabled"]?.default, false);
+  assert.equal(configProps["koality.updateCheckEnabled"]?.scope, "application");
+  assert.ok(configProps["koality.updateEndpoint"]);
+  assert.equal(configProps["koality.updateEndpoint"]?.scope, "application");
+  assert.equal(
+    configProps["koality.updateEndpoint"]?.default,
+    "https://api.github.com/repos/Koality-Assured/koality-assured-ide/releases/latest"
+  );
 
   assert.equal(manifest.capabilities?.untrustedWorkspaces?.supported, "limited");
   assert.deepEqual(manifest.capabilities?.untrustedWorkspaces?.restrictedConfigurations, [
     "koality.harnessBinaryPath",
     "koality.stateDbPath",
     "koality.permissionMode",
+    "koality.vaultInjectionMode",
   ]);
 
   const lower = rawText.toLowerCase();
@@ -249,7 +288,7 @@ test("koality-assured-core package.json manifest matches requirements", () => {
   assert.equal(lower.includes("microsoft.com"), false);
 });
 
-test("activate registers all 3 views, 5 commands, and 3 status bar items and deactivate disposes cleanly", async () => {
+test("activate registers all 3 views, 5 commands, and 7 status bar items and deactivate disposes cleanly", async () => {
   const mock = createMockVscode();
   const context = { subscriptions: [] };
 
@@ -273,8 +312,19 @@ test("activate registers all 3 views, 5 commands, and 3 status bar items and dea
     assert.equal(mock.registeredCommands.has(cmd), true, `Expected command ${cmd}`);
   }
 
-  assert.equal(mock.statusBarItems.length, 3);
-  assert.equal(mock.statusBarItems.every((item) => item.visible && !item.disposed), true);
+  // Slice 10 adds the prompt-cache metering item (visible) and two failure
+  // badges, both hidden until a provider failure activates them: the frontier
+  // deferral badge (quota-confirmed only) and the generic provider-failure
+  // badge.
+  assert.equal(mock.statusBarItems.length, 7);
+  assert.equal(mock.statusBarItems.every((item) => !item.disposed), true);
+  const deferralItem = mock.statusBarItems.find((item) => item.name === "Koality Frontier Deferral");
+  const failureItem = mock.statusBarItems.find((item) => item.name === "Koality Provider Failure");
+  assert.ok(deferralItem);
+  assert.ok(failureItem);
+  assert.equal(deferralItem.visible, false);
+  assert.equal(failureItem.visible, false);
+  assert.equal(mock.statusBarItems.filter((item) => item.visible).length, 5);
   assert.ok(context.subscriptions.length >= 11);
 
   await mock.api.commands.executeCommand("koality.compactSession");

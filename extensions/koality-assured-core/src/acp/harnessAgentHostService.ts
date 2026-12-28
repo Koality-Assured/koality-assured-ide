@@ -28,6 +28,7 @@ import type {
   AcpPermissionToolCallSummary,
   AcpPermissionResponseResult,
   AcpPromptBlock,
+  AcpReasoningControls,
   AcpSessionCloseResult,
   AcpSessionLoadResult,
   AcpSessionNewParams,
@@ -116,6 +117,7 @@ export interface AcpRequestOptions {
 
 export interface AcpNewSessionOptions extends AcpRequestOptions {
   readonly model?: string;
+  readonly reasoning?: AcpReasoningControls;
 }
 
 interface PendingRequest {
@@ -220,6 +222,7 @@ export class HarnessAgentHostService {
   private pendingPermissionCount = 0;
   private state: "idle" | "starting" | "running" | "stopping" = "idle";
   private stopPromise: Promise<void> | undefined;
+  private lastSessionNewPayload: AcpSessionNewParams | undefined;
 
   constructor(options: HarnessAgentHostOptions) {
     this.command = options.command;
@@ -246,6 +249,15 @@ export class HarnessAgentHostService {
 
   get pid(): number | undefined {
     return this.child?.pid;
+  }
+
+  /**
+   * The exact session/new params payload written to the agent's stdin last
+   * time a session was created (payload verification surface for the
+   * reasoning-forwarding contract).
+   */
+  get lastSessionNewParams(): AcpSessionNewParams | undefined {
+    return this.lastSessionNewPayload;
   }
 
   get isRunning(): boolean {
@@ -423,8 +435,22 @@ export class HarnessAgentHostService {
       typeof options?.model === "string" && options.model.trim().length > 0
         ? options.model.trim()
         : undefined;
+    const reasoning =
+      options?.reasoning && Number.isFinite(options.reasoning.thinkingBudget)
+        ? {
+            thinkingBudget: Math.max(0, Math.round(options.reasoning.thinkingBudget)),
+            effort: typeof options.reasoning.effort === "string" ? options.reasoning.effort : "",
+          }
+        : undefined;
     const payload: AcpSessionNewParams =
-      model !== undefined ? { cwd, mcpServers, model } : { cwd, mcpServers };
+      model !== undefined && reasoning !== undefined
+        ? { cwd, mcpServers, model, reasoning }
+        : model !== undefined
+          ? { cwd, mcpServers, model }
+          : reasoning !== undefined
+            ? { cwd, mcpServers, reasoning }
+            : { cwd, mcpServers };
+    this.lastSessionNewPayload = payload;
     const result = await this.sendRequest<AcpSessionNewResult>(
       "session/new",
       payload,

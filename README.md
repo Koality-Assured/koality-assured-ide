@@ -53,7 +53,8 @@ koality-assured-ide/
 │       ├── src/
 │       │   ├── acp/                      # ACP v1 NDJSON host, protocol types, process-tree guard
 │       │   ├── sync/                     # Read-only SQLite WAL session sync & compaction checkpoints
-│       │   ├── views/                    # Chat REPL webview, Spoke Hub & Worktree tree providers
+│       │   ├── vault/                    # Vault CLI runner, PKCE loopback OAuth, in-memory credential proxy
+│       │   ├── views/                    # Chat REPL webview, Spoke Hub, Worktree & Secrets tree providers
 │       │   ├── extension.ts              # Extension activation, runtime wiring & command handlers
 │       │   ├── statusBar.ts              # Spoke, worktree & context fuel gauge status bar items
 │       │   └── vscodeApi.ts              # VS Code API boundary & test override shim
@@ -64,12 +65,14 @@ koality-assured-ide/
 │   └── disable-telemetry.patch           # Neutralizes ITelemetryService with NullTelemetryService
 ├── tests/
 │   ├── fixtures/mock-acp-agent.mjs       # Local mock ACP v1 NDJSON agent for integration tests
+│   ├── agent-startup.test.mjs            # Agent-first boot, startup mode & agent indicator tests
 │   ├── acp-host.test.mjs                 # ACP host handshake, streaming, permissions & tree kill
 │   ├── core-extension.test.mjs           # Extension manifest, views, status bar & overlay tests
 │   ├── prepare-source.test.mjs           # Patch pipeline & config assertions
 │   ├── product.test.mjs                  # Product configuration & Open VSX assertions
 │   ├── runtime-integration.test.mjs      # End-to-end WAL sync, compaction & ACP prompt bridge tests
-│   └── session-store-sync.test.mjs       # SQLite WAL data_version sync & compaction digest tests
+│   ├── session-store-sync.test.mjs       # SQLite WAL data_version sync & compaction digest tests
+│   └── vault.test.mjs                    # Vault status, PKCE loopback & credential injection tests
 ├── .editorconfig
 ├── .markdownlint-cli2.jsonc
 ├── CONTRIBUTING.md

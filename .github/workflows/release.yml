@@ -1,0 +1,372 @@
+name: Release
+
+# Slice 12: multi-platform release engineering. Triggered on `v*` tags.
+#
+# HONEST SCOPE (binding): this repository's CI has no signing certificates,
+# Apple Developer credentials, or Cosign keys, and Code-OSS full-desktop
+# packaging (Electron product build) happens in the upstream-prepared
+# `.upstream/vscode` tree, NOT here. This pipeline therefore builds and
+# verifies the release INPUTS: the built-in extension VSIX, the deterministic
+# packaging configs (Inno Setup script, macOS notarization scaffold, Linux
+# deb/rpm wrapper), the CycloneDX SBOM, the release-provenance manifest, and
+# SHA256SUMS.txt over every uploaded artifact EXCEPT the checksum file itself
+# and its detached Cosign signature (authenticated independently by Cosign).
+# Signing/notarization steps ship
+# configured-but-dormant and are gated on repository secrets:
+#   - Authenticode (Windows): WINDOWS_CERT_THUMBPRINT + WINDOWS_TIMESTAMP_URL
+#   - macOS codesign + notarization: APPLE_IDENTITY, APPLE_NOTARY_APPLE_ID,
+#     APPLE_NOTARY_APPLE_ID_PASSWORD, APPLE_NOTARY_TEAM_ID
+#   - Cosign signature of SHA256SUMS.txt: COSIGN_PRIVATE_KEY (+ optional
+#     COSIGN_PASSWORD)
+# Each dormant step emits an explicit `::notice::` when its secrets are
+# absent. See docs/release-engineering.md for the full residual list.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+# Least privilege by default; each job re-declares exactly what it needs.
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Release inputs: full battery, fail-closed version stamp, VSIX, SBOM,
+  # provenance manifest.
+  # ---------------------------------------------------------------------------
+  release-inputs:
+    name: Release Inputs (battery + VSIX + SBOM + manifest)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify version stamp consistency (fail closed)
+        run: node build/scripts/release-version.ts --tag "${GITHUB_REF_NAME}" --check-only
+
+      - name: Run full battery
+        run: |
+          npm run lint
+          npm run lint:md
+          npm run typecheck
+          npm run build:ext
+          npm test
+
+      - name: Package built-in extension (VSIX)
+        # CI-only CLI, pinned by exact version. vsce refuses non-critical
+        # metadata with --allow-missing-repository (the extension ships in the
+        # product build and Open VSX, not from this repo's CI identity).
+        run: npx --yes @vscode/vsce@4.1.1 package --allow-missing-repository --no-dependencies --out "dist/koality-assured-core-${GITHUB_REF_NAME#v}.vsix"
+
+      - name: Generate CycloneDX SBOM (npm dependency graph)
+        # CI-only CLI, pinned by exact version; emits a CycloneDX JSON BOM of
+        # the package-lock dependency graph.
+        run: npx --yes @cyclonedx/cyclonedx-npm@7.0.1 --output-file "dist/sbom.cdx.json" --output-format JSON
+
+      - name: Generate release manifest (provenance inputs)
+        run: node build/scripts/release-manifest.ts --tag "${GITHUB_REF_NAME}" --out dist/release-manifest.json
+
+      - name: Verify release manifest determinism
+        run: node build/scripts/release-manifest.ts --tag "${GITHUB_REF_NAME}" --out dist/release-manifest.json --check-only
+
+      - name: Upload release-inputs artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-inputs
+          path: dist/
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Windows: deterministic Inno Setup script + portable input bundle.
+  # Produces packaging CONFIGS and the VSIX input bundle; the actual
+  # installer compilation (ISCC) and Authenticode signing are dormant,
+  # gated on the full product build (see module docstring above).
+  # ---------------------------------------------------------------------------
+  build-windows:
+    name: Windows Packaging Inputs (Inno Setup script + portable bundle)
+    runs-on: windows-latest
+    needs: release-inputs
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4
+        with:
+          node-version: 22
+
+      - name: Download release inputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-inputs
+          path: dist
+
+      - name: Render Inno Setup script + portable README (deterministic)
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node build/scripts/render-release-templates.ts --version "${VERSION}" --only inno-setup --only portable-readme --out-dir build/release/windows
+
+      - name: Verify deterministic re-render (--check-only)
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node build/scripts/render-release-templates.ts --version "${VERSION}" --only inno-setup --out-dir build/release/windows --check-only
+
+      - name: Assemble Windows portable input bundle (zip)
+        # INPUT BUNDLE (VSIX + README + release-manifest.json), not a runnable
+        # portable product: the portable PRODUCT payload requires the Code-OSS
+        # product build (residual, see docs/release-engineering.md).
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          New-Item -ItemType Directory -Force -Path "dist/portable" | Out-Null
+          Copy-Item "build/release/windows/PORTABLE-INPUTS-README.txt" "dist/portable/README.txt"
+          Copy-Item "dist/koality-assured-core-*.vsix" "dist/portable/"
+          Copy-Item "dist/release-manifest.json" "dist/portable/"
+          Compress-Archive -Path "dist/portable/*" -DestinationPath "dist/koality-assured-ide-$version-windows-portable-inputs.zip" -Force
+
+      - name: Assert portable bundle contents (exactly VSIX + README + manifest)
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = "dist/koality-assured-ide-$version-windows-portable-inputs.zip"
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $names = @($zip.Entries | ForEach-Object { $_.FullName }) | Sort-Object
+            $expected = @(
+              "README.txt",
+              "release-manifest.json",
+              (Get-ChildItem "dist/portable/koality-assured-core-*.vsix").Name
+            ) | Sort-Object
+            if (($names -join "`n") -ne ($expected -join "`n")) {
+              throw "portable bundle contents mismatch; got [$($names -join ', ')], expected [$($expected -join ', ')]"
+            }
+          } finally {
+            $zip.Dispose()
+          }
+          Write-Host "::notice::Windows portable bundle verified: exactly the extension VSIX + README + release-manifest.json (release inputs only). ISCC installer compilation and Authenticode signing (WINDOWS_CERT_THUMBPRINT, WINDOWS_TIMESTAMP_URL) are dormant: they require the Code-OSS product build outside this repository."
+
+      - name: Upload Windows release inputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-release-inputs
+          path: |
+            build/release/windows/**
+            dist/koality-assured-ide-*-windows-portable-inputs.zip
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # macOS: DMG staging scaffold. Renders the codesign entitlements and the
+  # fail-closed notarization script. Produces CONFIGS only; the universal
+  # DMG (darwin-arm64 + darwin-x64 via lipo) requires the product build, and
+  # notarization additionally requires the APPLE_* secrets.
+  # ---------------------------------------------------------------------------
+  build-macos:
+    name: macOS DMG Staging (dormant notarization)
+    runs-on: macos-latest
+    needs: release-inputs
+    permissions:
+      contents: read
+    env:
+      HAS_APPLE_IDENTITY: ${{ secrets.APPLE_IDENTITY != '' }}
+      HAS_APPLE_NOTARY: ${{ secrets.APPLE_NOTARY_APPLE_ID != '' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4
+        with:
+          node-version: 22
+
+      - name: Download release inputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-inputs
+          path: dist
+
+      - name: Render macOS entitlements + notarization script (deterministic)
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node build/scripts/render-release-templates.ts --version "${VERSION}" --only macos-entitlements --only macos-notarize --out-dir build/release/macos
+
+      - name: Verify deterministic re-render (--check-only)
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node build/scripts/render-release-templates.ts --version "${VERSION}" --only macos-notarize --out-dir build/release/macos --check-only
+
+      - name: Notarize DMG (dormant — explicit notice)
+        run: |
+          if [ "${HAS_APPLE_IDENTITY}" != "true" ] || [ "${HAS_APPLE_NOTARY}" != "true" ]; then
+            echo "::notice::macOS codesign/notarization is DORMANT: requires repository secrets APPLE_IDENTITY, APPLE_NOTARY_APPLE_ID, APPLE_NOTARY_APPLE_ID_PASSWORD, APPLE_NOTARY_TEAM_ID. Rendered build/release/macos/{entitlements.plist,notarize-dmg.sh} are attached as release inputs; the script fails closed without those secrets."
+          else
+            echo "::notice::APPLE_* secrets are configured, but no DMG exists in this pipeline: the universal Code-OSS product build (darwin-arm64 + darwin-x64) happens in the upstream-prepared .upstream/vscode tree, outside this repository (see docs/release-engineering.md). notarize-dmg.sh fails closed until a staged DMG + .app from the product build is provided."
+          fi
+
+      - name: Upload macOS release inputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-release-inputs
+          path: build/release/macos/**
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Linux: deb/rpm build wrapper. Renders the fail-closed wrapper script that
+  # drives the verified upstream gulp tasks at the 1.147.0 pin. Produces a
+  # CONFIG only; actual package compilation is dormant (product build).
+  # ---------------------------------------------------------------------------
+  build-linux:
+    name: Linux Packaging Inputs (deb/rpm wrapper)
+    runs-on: ubuntu-latest
+    needs: release-inputs
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4
+        with:
+          node-version: 22
+
+      - name: Download release inputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-inputs
+          path: dist
+
+      - name: Render Linux deb/rpm wrapper (deterministic)
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node build/scripts/render-release-templates.ts --version "${VERSION}" --only linux-package --out-dir build/release/linux
+
+      - name: Verify deterministic re-render (--check-only)
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node build/scripts/render-release-templates.ts --version "${VERSION}" --only linux-package --out-dir build/release/linux --check-only
+
+      - name: Upload Linux release inputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-release-inputs
+          path: build/release/linux/**
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Publish: checksums over every uploadable artifact, dormant Cosign
+  # signature, draft GitHub Release (a human publishes it).
+  # ---------------------------------------------------------------------------
+  publish-release:
+    name: Checksums + Cosign (dormant) + Draft GitHub Release
+    runs-on: ubuntu-latest
+    needs: [release-inputs, build-windows, build-macos, build-linux]
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      HAS_COSIGN_KEY: ${{ secrets.COSIGN_PRIVATE_KEY != '' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4
+        with:
+          node-version: 22
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: "*release-inputs"
+          merge-multiple: true
+          path: upload-dir
+
+      - name: Re-verify version stamp before publishing (fail closed)
+        run: node build/scripts/release-version.ts --tag "${GITHUB_REF_NAME}" --check-only
+
+      - name: Write SHA256SUMS.txt (covers every artifact EXCEPT the checksum
+          file itself and its detached Cosign signature, which is authenticated
+          independently)
+        run: node build/scripts/write-checksums.ts --input-dir upload-dir --output upload-dir/SHA256SUMS.txt
+
+      - name: Verify SHA256SUMS.txt (--check-only)
+        run: node build/scripts/write-checksums.ts --input-dir upload-dir --output upload-dir/SHA256SUMS.txt --check-only
+
+      - name: Install Cosign
+        if: env.HAS_COSIGN_KEY == 'true'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Cosign-sign SHA256SUMS.txt
+        if: env.HAS_COSIGN_KEY == 'true'
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          # Key material is written to a local file for cosign and deleted
+          # immediately after; the value is never echoed (GitHub also masks
+          # registered secrets in logs).
+          printf '%s' "${COSIGN_PRIVATE_KEY}" > cosign.key
+          cosign sign-blob --yes --key cosign.key --output-signature upload-dir/SHA256SUMS.txt.sig upload-dir/SHA256SUMS.txt
+          rm -f cosign.key
+
+      - name: Cosign signature (dormant — explicit notice)
+        if: env.HAS_COSIGN_KEY != 'true'
+        run: |
+          echo "::notice::Cosign signing is DORMANT: requires the COSIGN_PRIVATE_KEY repository secret (and optionally COSIGN_PASSWORD for encrypted keys). SHA256SUMS.txt is uploaded unsigned. Keyless OIDC signing (id-token: write is already granted) can be enabled by replacing the key-based invocation with 'cosign sign-blob --yes'; document the choice in docs/release-engineering.md before activating."
+
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          cat > draft-notes.md <<'NOTES'
+          ## Koality Assured IDE (release inputs)
+
+          This draft release is published by a human after review. Contents are
+          the verified release INPUTS from this repository's pipeline:
+
+          - `koality-assured-core-<version>.vsix` — built-in Koality Harness
+            system extension (from `extensions/koality-assured-core`).
+          - `koality-assured-ide-<version>-windows-portable-inputs.zip` —
+            Windows portable INPUT bundle (VSIX + README +
+            release-manifest.json; not a runnable product; see
+            docs/release-engineering.md).
+          - Rendered packaging configs: Windows Inno Setup script, macOS
+            entitlements + dormant notarization script, Linux deb/rpm wrapper.
+          - `sbom.cdx.json` — CycloneDX SBOM of the npm dependency graph.
+          - `release-manifest.json` — provenance inputs (upstream pin, patch
+            list, versions).
+          - `SHA256SUMS.txt` — sha256sum-compatible checksums covering every
+            uploaded artifact EXCEPT `SHA256SUMS.txt` itself and its detached
+            Cosign signature `SHA256SUMS.txt.sig` (when the
+            COSIGN_PRIVATE_KEY secret is configured), which is authenticated
+            independently by Cosign over the checksum file.
+
+          Full desktop installers (Inno Setup, notarized DMG, AppImage) are
+          dormant: they require the Code-OSS product build in the
+          upstream-prepared `.upstream/vscode` tree and the signing secrets
+          documented in docs/release-engineering.md.
+          NOTES
+          gh release create "${GITHUB_REF_NAME}" --draft --title "Koality Assured IDE v${VERSION}" --notes-file draft-notes.md upload-dir/*

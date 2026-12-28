@@ -1,4 +1,5 @@
 import process from "node:process";
+import path from "node:path";
 import { HarnessAgentHostService } from "./acp/harnessAgentHostService.ts";
 import {
   classifyPermissionToolCall,
@@ -15,6 +16,22 @@ import { SpokeManagerService } from "./spokes/spokeManagerService.ts";
 import type { SpokeSyncResult, WorktreeDiscoveryResult } from "./spokes/spokeTypes.ts";
 import { WorktreeDiscoveryService } from "./spokes/worktreeDiscoveryService.ts";
 import { HarnessStatusBarController } from "./statusBar.ts";
+import type { AgentStartupMode } from "./statusBar.ts";
+import { AuthStatusService } from "./vault/authStatusService.ts";
+import { HarnessCliRunner } from "./vault/cliRunner.ts";
+import { VaultLoginService } from "./vault/vaultLoginService.ts";
+import {
+  createCliCompletionDelegate,
+} from "./vault/vaultLoginService.ts";
+import type { VaultLoginResult } from "./vault/vaultLoginService.ts";
+import {
+  planVaultExecSpawn,
+  providerInjectionKeys,
+  VaultProxyService,
+} from "./vault/vaultProxyService.ts";
+import type {
+  VaultAuthStatusSnapshot,
+} from "./vault/authStatusService.ts";
 import { CompactionService } from "./sync/compactionService.ts";
 import {
   resolveStateDbPath,
@@ -26,12 +43,75 @@ import type {
   HarnessSession,
 } from "./sync/sessionStoreTypes.ts";
 import {
+  deriveAgentTaskSlugFromArea,
+  localTimestampSlug,
+  spawnAgentTask,
+} from "./worktrees/agentTaskSpawnService.ts";
+import type { AgentTaskSpawnResult } from "./worktrees/agentTaskSpawnService.ts";
+import { StreamingDiffService } from "./diffs/streamingDiffService.ts";
+import type { StreamingDiffEntryResult } from "./diffs/streamingDiffService.ts";
+import { applyMergeToFile, MergeApplyError } from "./diffs/mergeApply.ts";
+import {
+  mergeThreeWay,
+  resolveConflicts,
+  type MergeResolutionChoice,
+  type ThreeWayMergeResult,
+} from "./diffs/threeWayMerge.ts";
+import {
   ChatViewProvider,
   DEFAULT_CHAT_MAX_STREAM_CHARS,
   type ChatMessage,
+  type DiffSummaryPayload,
 } from "./views/chatViewProvider.ts";
+import { SemanticMergePanel } from "./views/mergeViewProvider.ts";
+import type { MergeViewState } from "./views/mergeViewProvider.ts";
+import { WorktreeClaimWatcher } from "./worktrees/claimWatcher.ts";
+import {
+  computeClaimContention,
+  extractActiveEditorPaths,
+} from "./worktrees/claimContention.ts";
+import {
+  buildWorktreeVirtualUriString,
+  WorktreeDocumentService,
+} from "./worktrees/worktreeDocumentProvider.ts";
 import { SpokeHubViewProvider, type SpokeEntry } from "./views/spokeHubViewProvider.ts";
+import { VaultViewProvider } from "./views/vaultViewProvider.ts";
 import { WorktreeViewProvider } from "./views/worktreeViewProvider.ts";
+import {
+  computeMeteringSnapshot,
+  describeReasoningControls,
+  normalizeReasoningControls,
+  parseReasoningSlashValue,
+  type MeteringSnapshot,
+  type ReasoningControls,
+  type ReasoningParseResult,
+} from "./telemetry/modelCatalog.ts";
+import {
+  DEFAULT_LOCAL_PROBE_TARGETS,
+  formatLocalHud,
+  parseHardwareProfile,
+  probeLocalEndpoint,
+  type LocalProbeTarget,
+} from "./telemetry/localRuntimeHud.ts";
+import {
+  classifyProviderFailure,
+  isDeferralRecoveryStopReason,
+  readSecondaryQuotaState,
+  withSecondaryQuotaState,
+  type QuotaStateReadResult,
+  type SecondaryQuotaState,
+} from "./telemetry/frontierDeferral.ts";
+import {
+  RateGate,
+  TerminalAgentBridge,
+  buildTerminalContextPrompt,
+  type TerminalBridgeMode,
+  type TerminalCommandResult,
+} from "./terminal/terminalAgentBridge.ts";
+import {
+  evaluateStagedCommand,
+  type CommandSafetyVerdict,
+} from "./terminal/commandGuard.ts";
 import {
   resolveVscodeApi,
   type Disposable,
@@ -40,6 +120,11 @@ import {
   type VscodeApi,
   type WorkspaceConfiguration,
 } from "./vscodeApi.ts";
+import {
+  DEFAULT_UPDATE_ENDPOINT,
+  runUpdateCheck,
+  type UpdateCheckOutcome,
+} from "./update/updateChecker.ts";
 
 const DEFAULT_CONTEXT_LIMIT_TOKENS = 128_000;
 const DEFAULT_ACP_BINARY = "koality-harness";
@@ -47,7 +132,21 @@ const DEFAULT_ACP_ARGS: readonly string[] = ["acp"];
 const DEFAULT_CANCEL_GRACE_TIMEOUT_MS = 2_000;
 const MAX_CONCURRENT_INTERACTIVE_PROMPTS = 4;
 const VALID_PERMISSION_MODES = new Set(["ask", "auto-edit", "yolo"]);
+const VALID_STARTUP_MODES = new Set(["agent", "editor"]);
+const VALID_VAULT_INJECTION_MODES = new Set(["off", "in-memory", "cli-exec"]);
+const VALID_TERMINAL_BRIDGE_MODES = new Set(["off", "native", "all"]);
+const MAX_STAGED_COMMAND_CHARS = 512;
+const TERMINAL_MILESTONE_WINDOW_MS = 60_000;
+const TERMINAL_MILESTONE_MAX_EVENTS = 10;
+const WORKBENCH_HARNESS_VIEW_COMMAND = "workbench.view.extension.koality-harness";
+const CHAT_VIEW_FOCUS_COMMAND = "koality.chatView.focus";
 const TURN_STREAM_TRUNCATION_NOTICE = "\n...[stream output truncated]";
+const MAIN_WORKSPACE_LABEL = "Main Workspace";
+const CONTENTION_DEBOUNCE_MS = 150;
+const WORKTREE_CLAIM_WATCHER_DIRS = (workspaceRoot: string): readonly string[] => [
+  path.join(workspaceRoot, ".git", "worktree-claims"),
+  path.join(workspaceRoot, "scratch", "worktrees"),
+];
 
 let activeInteractivePermissionPrompts = 0;
 
@@ -65,6 +164,22 @@ export interface ActivateOptions {
   readonly enableSessionSync?: boolean;
   readonly cancelGraceTimeoutMs?: number;
   readonly maxAssistantTurnChars?: number;
+  readonly vaultLoopbackPort?: number;
+  /** Test/diagnostic seam for the Local LLM HUD probes (loopback only). */
+  readonly localProbeFetch?: (url: string, init?: { signal?: AbortSignal }) => Promise<Response>;
+  /** Test/diagnostic seam returning the `harness local onboarding --json` payload. */
+  readonly localHardwareProfileLoader?: () => Promise<unknown>;
+  readonly localProbeTargets?: readonly LocalProbeTarget[];
+  /** Test/config seam for the Slice 11 terminal→agent bridge mode. */
+  readonly terminalAgentBridgeMode?: TerminalBridgeMode;
+  /** Test seam: running IDE/extension version for the Slice 12 updater. */
+  readonly ideVersion?: string;
+  /** Test/diagnostic seam for the Slice 12 update-endpoint fetch. */
+  readonly updateFetch?: (url: string, init?: { signal?: AbortSignal }) => Promise<Response>;
+  /** Test seam: monotonic-ish clock for the Slice 12 update interval floor. */
+  readonly updateNow?: () => number;
+  /** Test seam: update check interval override (ms). */
+  readonly updateIntervalMs?: number;
 }
 
 export interface ActivatedExtension {
@@ -72,16 +187,29 @@ export interface ActivatedExtension {
   readonly chatViewProvider: ChatViewProvider;
   readonly spokeHubViewProvider: SpokeHubViewProvider;
   readonly worktreeViewProvider: WorktreeViewProvider;
+  readonly vaultViewProvider: VaultViewProvider;
+  readonly vaultProxy: VaultProxyService;
   readonly sessionSync: SessionStoreSyncService;
   readonly compactionService: CompactionService;
   readonly spokeManager: SpokeManagerService;
   readonly worktreeDiscovery: WorktreeDiscoveryService;
+  readonly worktreeDocumentService: WorktreeDocumentService;
+  readonly streamingDiff: StreamingDiffService;
+  readonly semanticMergePanel: SemanticMergePanel;
+  /** Slice 11 terminal→agent bridge (undefined when off/untrusted). */
+  readonly terminalBridge?: TerminalAgentBridge;
+  /** Slice 12 updater: one information-only check (manual bypasses gates). */
+  checkForUpdates(manual?: boolean): Promise<UpdateCheckOutcome | undefined>;
+  readonly getTerminalResults: () => readonly TerminalCommandResult[];
   readonly agentHost?: HarnessAgentHostService;
   readonly agentCapabilities?: AcpAgentCapabilities;
+  readonly initializeResult?: Record<string, unknown>;
   ensureAgentHost(): Promise<HarnessAgentHostService>;
   getActiveSessionId(): string | null;
   setActiveSessionId(sessionId: string | null): void;
   getCompactionCheckpoint(sessionId: string): CompactionCheckpoint | undefined;
+  getReasoningControls(): ReasoningControls;
+  probeLocalRuntime(): Promise<string>;
 }
 
 const activeDisposables: Disposable[] = [];
@@ -150,6 +278,36 @@ export function readTrustedApplicationConfigString(
     normalizeNonEmptyString(inspected.globalValue) ??
     normalizeNonEmptyString(inspected.defaultValue)
   );
+}
+
+/**
+ * Boots the workbench into agent mode by revealing the Koality Harness view
+ * container and focusing the Agent Chat webview. Behavior is opt-out via the
+ * "editor" startup mode and degrades gracefully (never throws) when the
+ * workbench commands are unavailable, such as in headless or test runtimes.
+ */
+export async function executeAgentStartupFocus(
+  vscode: VscodeApi,
+  startupMode: string
+): Promise<boolean> {
+  if (startupMode !== "agent") {
+    return false;
+  }
+  if (vscode.workspace?.isTrusted !== true) {
+    return false;
+  }
+  const commands = vscode.commands;
+  if (!commands || typeof commands.executeCommand !== "function") {
+    return false;
+  }
+  try {
+    await commands.executeCommand(WORKBENCH_HARNESS_VIEW_COMMAND);
+    await commands.executeCommand(CHAT_VIEW_FOCUS_COMMAND);
+    return true;
+  } catch {
+    // Workbench commands can be unavailable or rejected; agent-first boot is best-effort.
+    return false;
+  }
 }
 
 export interface ResolvePermissionDecisionOptions {
@@ -274,6 +432,9 @@ export async function activate(
     readonly acpBinary: string;
     readonly defaultModel: string | undefined;
     readonly permissionMode: string;
+    readonly startupMode: AgentStartupMode;
+    readonly vaultInjectionMode: string;
+    readonly terminalAgentBridgeMode: TerminalBridgeMode;
   } => {
     const trusted = isWorkspaceTrusted();
     const koalityConfig = vscode.workspace?.getConfiguration("koality");
@@ -293,6 +454,30 @@ export async function activate(
     );
     const rawPermissionMode =
       readTrustedApplicationConfigString(koalityConfig, "permissionMode", trusted) ?? "ask";
+
+    const rawStartupMode =
+      readTrustedApplicationConfigString(koalityConfig, "startupMode", trusted) ?? "agent";
+    const startupMode: AgentStartupMode = VALID_STARTUP_MODES.has(rawStartupMode)
+      ? (rawStartupMode as AgentStartupMode)
+      : "agent";
+    const rawVaultInjectionMode =
+      readTrustedApplicationConfigString(koalityConfig, "vaultInjectionMode", trusted) ??
+      "in-memory";
+    const vaultInjectionMode = VALID_VAULT_INJECTION_MODES.has(rawVaultInjectionMode)
+      ? rawVaultInjectionMode
+      : "in-memory";
+    // Terminal→agent bridge mode: forced "off" in untrusted workspaces (the
+    // feed is read-only, but terminal output is untrusted content that would
+    // flow into agent prompts; opting in is an explicit, trusted decision).
+    const rawTerminalBridgeMode =
+      normalizeNonEmptyString(options.terminalAgentBridgeMode) ??
+      readTrustedApplicationConfigString(koalityConfig, "terminalAgentBridge", trusted) ??
+      "off";
+    const terminalAgentBridgeMode: TerminalBridgeMode = VALID_TERMINAL_BRIDGE_MODES.has(
+      rawTerminalBridgeMode
+    )
+      ? (rawTerminalBridgeMode as TerminalBridgeMode)
+      : "off";
 
     let permissionMode = "ask";
     if (trusted) {
@@ -315,6 +500,9 @@ export async function activate(
       acpBinary,
       defaultModel,
       permissionMode,
+      startupMode,
+      vaultInjectionMode,
+      terminalAgentBridgeMode,
     };
   };
 
@@ -323,12 +511,76 @@ export async function activate(
   let currentAcpBinary = initialConfig.acpBinary;
   let currentDefaultModel = initialConfig.defaultModel;
   let currentPermissionMode = initialConfig.permissionMode;
+  let currentVaultInjectionMode = initialConfig.vaultInjectionMode;
 
   const statusBar = trackDisposable(context, new HarnessStatusBarController(vscode));
   statusBar.updateContextUsage(0, contextLimitTokens);
+  statusBar.updateAgentMode(initialConfig.startupMode);
+
+  // --- Reasoning telemetry state (Slice 10) --------------------------------
+  // Persisted per session via the typed workspaceState boundary when the host
+  // provides one; the CLI's ACP adapter has no native knob (verified gap), so
+  // these controls are IDE configuration forwarded on session/new requests.
+  const REASONING_WORKSPACE_STATE_KEY = "koality.reasoningControls";
+  const loadReasoningControls = (): ReasoningControls => {
+    const stored: unknown = context.workspaceState?.get(REASONING_WORKSPACE_STATE_KEY);
+    if (!isPlainObject(stored)) {
+      return { thinkingBudget: 0, effort: "" };
+    }
+    return normalizeReasoningControls({
+      thinkingBudget: typeof stored.thinkingBudget === "number" ? stored.thinkingBudget : 0,
+      effort: typeof stored.effort === "string" ? stored.effort : "",
+    });
+  };
+  let reasoningControls: ReasoningControls = loadReasoningControls();
+  const persistReasoningControls = (): void => {
+    const updated = context.workspaceState?.update(REASONING_WORKSPACE_STATE_KEY, {
+      thinkingBudget: reasoningControls.thinkingBudget,
+      effort: reasoningControls.effort,
+    });
+    if (updated && typeof (updated as Promise<void>).catch === "function") {
+      (updated as Promise<void>).catch(() => undefined);
+    }
+  };
+  const buildReasoningSessionMetadata = (): { reasoning: { thinkingBudget: number; effort: string } } | undefined => {
+    if (reasoningControls.thinkingBudget <= 0) {
+      return undefined;
+    }
+    return {
+      reasoning: {
+        thinkingBudget: reasoningControls.thinkingBudget,
+        effort: reasoningControls.effort,
+      },
+    };
+  };
+  const applyReasoningControls = (next: ReasoningControls, verb: "thinking" | "effort"): void => {
+    reasoningControls = next;
+    persistReasoningControls();
+    chatViewProvider.setReasoningState(reasoningControls);
+    chatViewProvider.postMilestone(`${verb} set to ${describeReasoningControls(reasoningControls)}`);
+  };
 
   const spokeHubViewProvider = trackDisposable(context, new SpokeHubViewProvider(vscode));
-  const worktreeViewProvider = trackDisposable(context, new WorktreeViewProvider(vscode));
+  const worktreeViewProvider = trackDisposable(
+    context,
+    new WorktreeViewProvider(vscode, [], { mainWorkspaceName: MAIN_WORKSPACE_LABEL })
+  );
+  let lastWorktreeDiscovery: WorktreeDiscoveryResult | undefined;
+  const worktreeDocumentService = new WorktreeDocumentService(vscode, {
+    resolveWorktreeRoot: (worktreeId) =>
+      lastWorktreeDiscovery?.worktrees.find((wt) => wt.slug === worktreeId)?.path,
+  });
+  const registeredFsProvider = worktreeDocumentService.register();
+  if (registeredFsProvider) {
+    trackDisposable(context, registeredFsProvider);
+  }
+  trackDisposable(context, worktreeDocumentService);
+  const vaultViewProvider = trackDisposable(
+    context,
+    new VaultViewProvider(vscode, {
+      loadStatus: async () => authStatusService.getStatus(isWorkspaceTrusted()),
+    })
+  );
 
   const sessionSync = trackDisposable(
     context,
@@ -344,19 +596,77 @@ export async function activate(
     normalizeNonEmptyString(vscode.workspace?.workspaceFolders?.[0]?.uri.fsPath) ??
     resolvedAcpCwd;
 
+  const vaultProxy = new VaultProxyService();
+  const buildVaultCliRunner = (binaryPath: string): HarnessCliRunner =>
+    new HarnessCliRunner({
+      binaryPath: normalizeNonEmptyString(options.spokeBinaryPath) ?? binaryPath,
+      argsPrefix: options.spokeCliArgsPrefix,
+      cwd: resolveWorkspaceRoot(),
+      env: options.spokeCliEnv,
+    });
+  let vaultCliRunner = buildVaultCliRunner(currentAcpBinary);
+  const authStatusService = new AuthStatusService({ cli: () => vaultCliRunner });
+  const openExternalUrl = async (url: string): Promise<void> => {
+    const envApi = vscode.env;
+    const uriFactory = vscode.Uri;
+    if (!envApi?.openExternal || !uriFactory?.parse) {
+      throw new Error(
+        "Browser launch is unavailable in this environment; complete 'harness auth login <provider>' in a terminal instead."
+      );
+    }
+    await envApi.openExternal(uriFactory.parse(url));
+  };
+  const vaultLoginService = new VaultLoginService({
+    openExternal: openExternalUrl,
+    completionDelegate: createCliCompletionDelegate({ cli: () => vaultCliRunner }),
+    precheck: () => {
+      vaultCliRunner.resolveBinaryPath();
+    },
+    redact: (text: string) => vaultProxy.redact(text),
+    statusProvider: async () => authStatusService.getStatus(isWorkspaceTrusted()),
+    ...(options.vaultLoopbackPort !== undefined
+      ? { port: options.vaultLoopbackPort }
+      : {}),
+    onEvent: (message: string) => {
+      chatViewProvider.postMilestone(vaultProxy.redact(message));
+    },
+    onLoginSuccess: (event) => {
+      // Default in-memory injection: the derived access token from the login
+      // exchange is populated into the proxy at login time so subsequent ACP
+      // host and CLI child spawns receive it without any disk persistence.
+      if (currentVaultInjectionMode === "off") {
+        return;
+      }
+      const [envKey] = providerInjectionKeys(event.provider);
+      if (!envKey) {
+        return;
+      }
+      vaultProxy.setInMemoryCredentials({ [envKey]: event.accessToken });
+      const injected =
+        currentVaultInjectionMode === "in-memory" || currentVaultInjectionMode === "cli-exec";
+      chatViewProvider.postMilestone(
+        injected
+          ? event.verification === "verified"
+            ? `Sign-in for ${event.provider} completed and verified against the harness CLI vault; agent child processes receive the credential in memory.`
+            : `Sign-in for ${event.provider} completed but could not be verified against the harness CLI vault (the CLI fingerprint cannot prove equality for long tokens); the IDE-injected value may differ from CLI-stored credentials and agent child processes receive the IDE-captured credential in memory.`
+          : `Sign-in for ${event.provider} completed; the credential is held by the harness CLI vault.`
+      );
+    },
+  });
+
   const buildSpokeManager = (binaryPath: string): SpokeManagerService =>
     new SpokeManagerService({
       binaryPath: normalizeNonEmptyString(options.spokeBinaryPath) ?? binaryPath,
       argsPrefix: options.spokeCliArgsPrefix,
       cwd: resolveWorkspaceRoot(),
-      env: options.spokeCliEnv,
+      env: vaultProxy.mergeInjectionEnv(options.spokeCliEnv),
     });
 
   const buildWorktreeDiscovery = (binaryPath: string): WorktreeDiscoveryService =>
     new WorktreeDiscoveryService({
       harnessBinaryPath: normalizeNonEmptyString(options.spokeBinaryPath) ?? binaryPath,
       harnessArgsPrefix: options.spokeCliArgsPrefix,
-      env: options.spokeCliEnv,
+      env: vaultProxy.mergeInjectionEnv(options.spokeCliEnv),
     });
 
   let spokeManager = buildSpokeManager(currentAcpBinary);
@@ -377,6 +687,7 @@ export async function activate(
   let startingHost: HarnessAgentHostService | undefined;
   let agentHostInitPromise: Promise<HarnessAgentHostService> | undefined;
   let agentCapabilities: AcpAgentCapabilities | undefined;
+  let lastInitializeResult: Record<string, unknown> | undefined;
   let acpSessionId: string | undefined;
   let replayingLoadSessionId: string | undefined;
   let replayLoadToChat = false;
@@ -407,6 +718,9 @@ export async function activate(
     if (turn.cancelGraceTimer !== undefined) {
       clearTimeout(turn.cancelGraceTimer);
       turn.cancelGraceTimer = undefined;
+    }
+    if (overlayKey) {
+      cancelTurnOverlay();
     }
     if (activeTurn?.token === turn.token) {
       activeTurn = undefined;
@@ -454,10 +768,164 @@ export async function activate(
         onNewSessionRequested: async () => {
           await vscode.commands.executeCommand("koality.newSession");
         },
+        onReasoningControlsChanged: async (source, value) => {
+          if (disposed) {
+            return;
+          }
+          const next =
+            source === "effort"
+              ? normalizeReasoningControls({ effort: String(value) })
+              : normalizeReasoningControls({ thinkingBudget: Number(value) });
+          applyReasoningControls(next, source === "effort" ? "effort" : "thinking");
+        },
+        onReasoningCommand: async (text) => {
+          if (disposed) {
+            return;
+          }
+          const trimmed = text.trim();
+          const spaceIndex = trimmed.indexOf(" ");
+          const kind = spaceIndex === -1 ? trimmed : trimmed.slice(0, spaceIndex);
+          const value = spaceIndex === -1 ? "" : trimmed.slice(spaceIndex + 1);
+          if (kind !== "/thinking" && kind !== "/effort") {
+            return;
+          }
+          const parsed: ReasoningParseResult = parseReasoningSlashValue(
+            kind === "/thinking" ? "thinking" : "effort",
+            value
+          );
+          if (!parsed.ok) {
+            chatViewProvider.postMilestone(parsed.usage);
+            return;
+          }
+          if (parsed.action === "show") {
+            const label = kind === "/thinking" ? "thinking" : "effort";
+            chatViewProvider.postMilestone(`${label}: ${describeReasoningControls(reasoningControls)}`);
+            return;
+          }
+          applyReasoningControls(parsed.state, kind === "/thinking" ? "thinking" : "effort");
+        },
+        onLocalHudRequested: async () => {
+          await vscode.commands.executeCommand("koality.probeLocalRuntime");
+        },
+        onRunStagedCommand: async (command) => {
+          if (!disposed) {
+            await vscode.commands.executeCommand("koality.runStagedTerminalCommand", command);
+          }
+        },
       },
       { maxStreamChars: maxAssistantTurnChars }
     )
   );
+
+  const toDiffSummaryPayload = (result: StreamingDiffEntryResult): DiffSummaryPayload => ({
+    fileKey: result.fileKey,
+    runIndex: result.runIndex,
+    final: result.final,
+    degraded: result.degraded,
+    insertions: result.insertions,
+    deletions: result.deletions,
+    hunkCount: result.hunks.length,
+    hunks: result.hunks.map((hunk) => ({
+      type: hunk.type,
+      oldStart: hunk.oldStart,
+      newStart: hunk.newStart,
+      preview: (hunk.newLines[0] ?? hunk.oldLines[0] ?? "").slice(0, 160),
+    })),
+    diagnosticsSuppressed: result.diagnostics.suppressed,
+    diagnosticsStable: result.diagnostics.stable,
+  });
+
+  const streamingDiff = trackDisposable(
+    context,
+    new StreamingDiffService({
+      onResult: (result) => {
+        if (!disposed) {
+          chatViewProvider.postDiffSummary(toDiffSummaryPayload(result));
+        }
+      },
+    })
+  );
+
+  chatViewProvider.setReasoningState(reasoningControls);
+
+  // --- Terminal→agent bridge (Slice 11) -------------------------------------
+  // Read-only terminal command feed, default OFF (`koality.terminalAgentBridge`).
+  // Registration is trust-gated: no subscription, no parsing, and no feed
+  // commands run in untrusted workspaces. The feed never executes anything.
+  let terminalBridge: TerminalAgentBridge | undefined;
+  const terminalMilestoneGate = new RateGate({
+    maxEvents: TERMINAL_MILESTONE_MAX_EVENTS,
+    windowMs: TERMINAL_MILESTONE_WINDOW_MS,
+  });
+  const handleTerminalCommandResult = (result: TerminalCommandResult): void => {
+    if (disposed || result.exitCode === 0) {
+      return;
+    }
+    const commandLabel =
+      typeof result.command === "string" && result.command.length > 0
+        ? result.command
+        : "unknown command";
+    if (terminalMilestoneGate.tryConsume()) {
+      chatViewProvider.postMilestone(
+        `terminal: ${commandLabel} exited ${result.exitCode}`
+      );
+    }
+  };
+  const reconcileTerminalBridge = (mode: TerminalBridgeMode): void => {
+    if (terminalBridge && (mode === "off" || !isWorkspaceTrusted())) {
+      terminalBridge.dispose();
+      terminalBridge = undefined;
+    }
+    if (!terminalBridge && mode !== "off" && isWorkspaceTrusted()) {
+      terminalBridge = new TerminalAgentBridge(vscode, {
+        mode,
+        onCommandResult: handleTerminalCommandResult,
+      });
+    }
+  };
+  if (initialConfig.terminalAgentBridgeMode !== "off") {
+    reconcileTerminalBridge(initialConfig.terminalAgentBridgeMode);
+  }
+  const lastTerminalResultInternal = (): TerminalCommandResult | undefined => {
+    const results = terminalBridge?.getResults() ?? [];
+    return results.length > 0 ? results[results.length - 1] : undefined;
+  };
+
+  // Speculative overlay wiring: each agent turn streams its edit text into a
+  // bounded overlay keyed by the turn token; the throttled background diff
+  // worker compares against the previous assistant turn's final text. The
+  // turn/cancel state machine is untouched: overlay lifecycle is derived
+  // purely from existing events.
+  let lastAssistantTurnText = "";
+  let overlayKey: string | undefined;
+  const beginTurnOverlay = (): void => {
+    if (overlayKey) {
+      streamingDiff.cancelEdit(overlayKey);
+    }
+    overlayKey = `turn:${activeTurn?.token ?? 0}`;
+    streamingDiff.beginEdit(overlayKey, lastAssistantTurnText);
+  };
+  const appendTurnOverlay = (text: string): void => {
+    if (overlayKey && text.length > 0) {
+      streamingDiff.appendEdit(overlayKey, text);
+    }
+  };
+  const endTurnOverlay = (finalText: string): void => {
+    if (!overlayKey) {
+      return;
+    }
+    if (finalText.length > 0) {
+      lastAssistantTurnText = finalText;
+    }
+    streamingDiff.endEdit(overlayKey);
+    overlayKey = undefined;
+  };
+  const cancelTurnOverlay = (): void => {
+    if (overlayKey) {
+      streamingDiff.cancelEdit(overlayKey);
+      overlayKey = undefined;
+    }
+  };
 
   const syncSessionToUi = (preferredSessionId?: string | null): void => {
     const candidateId =
@@ -483,6 +951,17 @@ export async function activate(
     const messages = sessionSync.getMessages(session.id);
     const usage = sessionSync.getTokenUsage(session.id);
     const checkpoint = compactionCheckpoints.get(session.id);
+    const metering: MeteringSnapshot = computeMeteringSnapshot({
+      provider: session.provider,
+      model: session.model,
+      inputTokens: usage.totalInputTokens,
+      outputTokens: usage.totalOutputTokens,
+      // The harness CLI reports no cached-token counts over ACP or in
+      // state.db (verified); the cache indicator renders "n/a" until a
+      // runtime emits them.
+      cachedTokens: null,
+      fallbackCeilingTokens: contextLimitTokens,
+    });
 
     if (checkpoint) {
       const retained = messages.filter(
@@ -495,7 +974,7 @@ export async function activate(
           content: msg.content,
         })),
       ]);
-      statusBar.updateContextUsage(usage.totalTokens, contextLimitTokens);
+      statusBar.updateContextUsage(usage.totalTokens, contextLimitTokens, metering);
       statusBar.markCompacted(
         checkpoint.compactedUpToOrder,
         checkpoint.digestSha256.slice(0, 12)
@@ -509,7 +988,7 @@ export async function activate(
         content: msg.content,
       }))
     );
-    statusBar.updateContextUsage(usage.totalTokens, contextLimitTokens);
+    statusBar.updateContextUsage(usage.totalTokens, contextLimitTokens, metering);
   };
 
   const handleSessionUpdate = (params: AcpSessionUpdateNotificationParams): void => {
@@ -564,6 +1043,7 @@ export async function activate(
             }
           }
           chatViewProvider.appendStreamChunk(text);
+          appendTurnOverlay(text);
         }
         break;
       }
@@ -577,6 +1057,16 @@ export async function activate(
       case "tool_call":
       case "tool_call_update": {
         chatViewProvider.postMilestone(formatToolMilestone(update));
+        // Tool-call edit content blocks also feed the speculative overlay so
+        // streamed file edits produce live hunks (bounded, session-scoped).
+        if (Array.isArray(update.content)) {
+          for (const block of update.content) {
+            const blockText = extractTextContent(block);
+            if (blockText.length > 0) {
+              appendTurnOverlay(blockText);
+            }
+          }
+        }
         break;
       }
       case "plan_update": {
@@ -595,6 +1085,7 @@ export async function activate(
     if (agentHost === hostToStop) {
       agentHost = undefined;
       agentCapabilities = undefined;
+      lastInitializeResult = undefined;
       acpSessionId = undefined;
     }
     if (startingHost === hostToStop) {
@@ -640,6 +1131,161 @@ export async function activate(
     return roots;
   };
 
+  // --- Semantic 3-way merge canvas (Slice 9) -------------------------------
+
+  const semanticMergePanel = trackDisposable(
+    context,
+    new SemanticMergePanel(vscode, {
+      onResolve: (conflictIndex, choice) => {
+        applyMergeChoice(conflictIndex, choice);
+      },
+      onApply: async () => {
+        await applyMergeResolutionInternal();
+      },
+    })
+  );
+
+  interface PendingSemanticMerge {
+    readonly merge: ThreeWayMergeResult;
+    readonly baseText: string;
+    readonly oursText: string;
+    readonly theirsText: string;
+    readonly label: string;
+    readonly filePath: string | undefined;
+    readonly choices: Map<number, MergeResolutionChoice>;
+  }
+
+  let pendingMerge: PendingSemanticMerge | undefined;
+
+  const buildMergeViewState = (applyError?: string): MergeViewState => {
+    const pending = pendingMerge;
+    if (!pending) {
+      return {
+        merge: {
+          mergedLines: [],
+          mergedText: "",
+          conflicts: [],
+          cleanRegionCount: 0,
+          conflicted: false,
+          variant: "myers",
+          trailingNewline: false,
+          degraded: false,
+        },
+        label: "No pending merge",
+        baseText: "",
+        resolvedChoices: new Map(),
+        applyError,
+      };
+    }
+    return {
+      merge: pending.merge,
+      label: pending.label,
+      filePath: pending.filePath,
+      baseText: pending.baseText,
+      resolvedChoices: pending.choices,
+      applyError,
+    };
+  };
+
+  const applyMergeChoice = (conflictIndex: number, choice: MergeResolutionChoice): void => {
+    const pending = pendingMerge;
+    if (!pending || disposed) {
+      return;
+    }
+    pending.choices.set(conflictIndex, choice);
+    semanticMergePanel.update(buildMergeViewState());
+    const unresolvedCount = pending.merge.conflicts.filter(
+      (conflict) => !pending.choices.has(conflict.index)
+    ).length;
+    chatViewProvider.postMilestone(
+      unresolvedCount === 0
+        ? `Merge conflict ${conflictIndex + 1} resolved (${choice}); all conflicts resolved. Use "Apply Resolution to File" to write the result.`
+        : `Merge conflict ${conflictIndex + 1} resolved (${choice}); ${unresolvedCount} remaining.`
+    );
+  };
+
+  const applyMergeResolutionInternal = async (): Promise<void> => {
+    const pending = pendingMerge;
+    if (!pending || disposed) {
+      return;
+    }
+    if (!pending.filePath) {
+      const notice =
+        "This merge canvas is preview-only (no target file); agent edits stay in isolated worktrees until explicitly applied.";
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showInformationMessage(notice);
+      return;
+    }
+    const unresolved = pending.merge.conflicts.filter(
+      (conflict) => !pending.choices.has(conflict.index)
+    );
+    if (unresolved.length > 0) {
+      const notice = `Resolve all ${unresolved.length} remaining conflict(s) before applying.`;
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return;
+    }
+    const resolvedText = resolveConflicts(pending.merge, pending.choices);
+    try {
+      const result = await applyMergeToFile({
+        targetPath: pending.filePath,
+        mergedText: resolvedText,
+        expectedBaseText: pending.baseText,
+        trustedRoots: collectExplicitTrustedRoots(),
+      });
+      chatViewProvider.postMilestone(
+        `Merge resolution applied to ${result.targetPath} (${result.bytesWritten} bytes written via exclusive-create temp + rename).`
+      );
+      pendingMerge = undefined;
+      semanticMergePanel.update(buildMergeViewState());
+    } catch (err) {
+      const detail = err instanceof MergeApplyError ? `${err.code}: ${err.message}` : String(err);
+      const notice = `Merge apply failed: ${detail}`;
+      chatViewProvider.postMilestone(notice);
+      semanticMergePanel.update(buildMergeViewState(detail));
+    }
+  };
+
+  const openSemanticMergeInternal = async (request?: unknown): Promise<ThreeWayMergeResult | undefined> => {
+    if (disposed) {
+      return undefined;
+    }
+    if (!isWorkspaceTrusted()) {
+      const notice = "Workspace is not trusted; the semantic merge canvas is disabled.";
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return undefined;
+    }
+    const req = isPlainObject(request) ? request : {};
+    const baseText = typeof req.baseText === "string" ? req.baseText : "";
+    const oursText = typeof req.oursText === "string" ? req.oursText : "";
+    const theirsText = typeof req.theirsText === "string" ? req.theirsText : "";
+    const filePath = normalizeNonEmptyString(req.filePath);
+    const label =
+      normalizeNonEmptyString(req.label) ?? filePath ?? "agent edit";
+    const merge = mergeThreeWay(baseText, oursText, theirsText);
+    pendingMerge = {
+      merge,
+      baseText,
+      oursText,
+      theirsText,
+      label,
+      filePath,
+      choices: new Map(),
+    };
+    const opened = semanticMergePanel.open(buildMergeViewState());
+    if (!opened) {
+      chatViewProvider.postMilestone(
+        "Semantic merge canvas is unavailable in this environment; the merge result is computed but unresolved."
+      );
+    } else {
+      chatViewProvider.postMilestone(
+        `Semantic merge opened for "${label}": ${merge.conflicts.length} conflict(s), ${merge.cleanRegionCount} clean region(s).`
+      );
+    }
+    return merge;
+  };
+
   const ensureAgentHost = async (): Promise<HarnessAgentHostService> => {
     if (disposed) {
       throw new Error("Koality core extension has been deactivated");
@@ -660,11 +1306,20 @@ export async function activate(
       const effectiveStateDbPath = enableSessionSync
         ? sessionSync.getDbPath()
         : currentStateDbPath;
+      let hostCommand = currentAcpBinary;
+      let hostArgs: readonly string[] = resolvedAcpArgs;
+      if (currentVaultInjectionMode === "cli-exec") {
+        const plan = planVaultExecSpawn(hostCommand, hostArgs, currentAcpBinary);
+        hostCommand = plan.command;
+        hostArgs = plan.args;
+      }
       const host = new HarnessAgentHostService({
-        command: currentAcpBinary,
-        args: resolvedAcpArgs,
+        command: hostCommand,
+        args: hostArgs,
         cwd: resolvedAcpCwd,
-        env: configuredStateDbPath ? { HARNESS_STATE_DB: effectiveStateDbPath } : undefined,
+        env: vaultProxy.mergeInjectionEnv(
+          configuredStateDbPath ? { HARNESS_STATE_DB: effectiveStateDbPath } : undefined
+        ),
         onPermissionRequest: (params) => {
           if (
             disposed ||
@@ -692,6 +1347,7 @@ export async function activate(
         if (agentHost === host) {
           agentHost = undefined;
           agentCapabilities = undefined;
+          lastInitializeResult = undefined;
           acpSessionId = undefined;
           if (activeTurn) {
             if (activeTurn.cancelGraceTimer !== undefined) {
@@ -724,6 +1380,7 @@ export async function activate(
         }
 
         agentCapabilities = initResult.agentCapabilities;
+        lastInitializeResult = initResult as unknown as Record<string, unknown>;
         agentHost = host;
         return host;
       } catch (err) {
@@ -790,6 +1447,7 @@ export async function activate(
     chatViewProvider.clearStream();
     chatViewProvider.setTurnActive(true);
     chatViewProvider.appendMessage("user", promptText);
+    beginTurnOverlay();
 
     let host: HarnessAgentHostService;
     try {
@@ -829,13 +1487,19 @@ export async function activate(
 
     try {
       if (!acpSessionId) {
-        const created = await host.newSession(
-          resolvedAcpCwd,
-          [],
-          currentDefaultModel ? { model: currentDefaultModel } : undefined
-        );
+        const created = await host.newSession(resolvedAcpCwd, [], {
+          ...(currentDefaultModel ? { model: currentDefaultModel } : {}),
+          ...buildReasoningSessionMetadata(),
+        });
         acpSessionId = created.sessionId;
         sessionSync.setActiveSessionId(acpSessionId);
+        if (reasoningControls.thinkingBudget > 0) {
+          chatViewProvider.postMilestone(
+            `Reasoning config forwarded with session/new metadata: thinking ${describeReasoningControls(
+              reasoningControls
+            )}. Note: the current harness CLI ACP adapter (internal/chat/acp.go) does not yet consume these fields; the values apply to future sessions.`
+          );
+        }
       }
 
       if (turn.cancelled || disposed) {
@@ -855,13 +1519,17 @@ export async function activate(
       activeAssistantTurnBuffer = "";
       activeAssistantTurnTruncated = false;
       chatViewProvider.clearStream();
+      endTurnOverlay(replyText);
 
       if (replyText.length > 0) {
         chatViewProvider.appendMessage("assistant", replyText);
       }
       if (result.stopReason === "cancelled" || turn.cancelled) {
         chatViewProvider.postMilestone("Turn cancelled.");
-      } else if (result.stopReason === "end_turn") {
+      } else if (isDeferralRecoveryStopReason(result.stopReason)) {
+        // A successful turn is the recovery signal for both badges.
+        statusBar.updateDeferral({ active: false });
+        statusBar.updateProviderFailure({ active: false });
         chatViewProvider.postMilestone("Turn complete.");
       } else {
         chatViewProvider.postMilestone(`Turn ended (${result.stopReason}).`);
@@ -876,9 +1544,43 @@ export async function activate(
         }
       } else {
         const detail = err instanceof Error ? err.message : String(err);
-        const notice = `Koality Harness prompt failed: ${detail}`;
-        chatViewProvider.postMilestone(notice);
-        chatViewProvider.appendMessage("system", notice);
+        const failure = classifyProviderFailure(detail);
+        if (failure.kind !== "other" && !disposed) {
+          // Quota check happens on failure events ONLY (never on a timer):
+          // the ACP error carries no quota signal, so the deferral-specific
+          // badge requires the CLI's scratch/quota_state.json lockout.
+          const quotaRead =
+            failure.kind === "generic_failure"
+              ? await readSecondaryQuotaState(resolveWorkspaceRoot()).catch(
+                  (): QuotaStateReadResult => ({ state: null, rootSource: "workspace-root-fallback" })
+                )
+              : { state: null as SecondaryQuotaState | null, rootSource: "workspace-root-fallback" as const };
+          const resolved = withSecondaryQuotaState(failure, quotaRead.state);
+          const notice =
+            resolved.kind === "quota_deferred" || resolved.kind === "generic_failure"
+              ? resolved.notice
+              : undefined;
+          statusBar.updateProviderFailure(
+            resolved.kind === "quota_deferred"
+              ? { active: false }
+              : resolved.kind === "generic_failure"
+                ? { active: true, notice: resolved.notice }
+                : { active: false }
+          );
+          statusBar.updateDeferral(
+            resolved.kind === "quota_deferred"
+              ? { active: true, notice: resolved.notice }
+              : { active: false }
+          );
+          if (notice && !disposed) {
+            chatViewProvider.postMilestone(notice);
+            chatViewProvider.appendMessage("system", notice);
+          }
+        } else {
+          const notice = `Koality Harness prompt failed: ${detail}`;
+          chatViewProvider.postMilestone(notice);
+          chatViewProvider.appendMessage("system", notice);
+        }
       }
     } finally {
       clearTurnState(turn);
@@ -960,6 +1662,7 @@ export async function activate(
       chatViewProvider.setTurnActive(false);
       stopHostGracefully(hostToStop);
       stopHostGracefully(initHostToStop);
+      vaultProxy.clear();
     },
   });
 
@@ -970,6 +1673,9 @@ export async function activate(
     const next = readRuntimeConfig();
     currentDefaultModel = next.defaultModel;
     currentPermissionMode = next.permissionMode;
+    statusBar.updateAgentMode(next.startupMode);
+    currentVaultInjectionMode = next.vaultInjectionMode;
+    reconcileTerminalBridge(next.terminalAgentBridgeMode);
 
     const binaryChanged = next.acpBinary !== currentAcpBinary;
     const nextResolvedStateDbPath = resolveStateDbPath(next.stateDbPath);
@@ -980,6 +1686,7 @@ export async function activate(
     if (binaryChanged) {
       spokeManager = buildSpokeManager(currentAcpBinary);
       worktreeDiscovery = buildWorktreeDiscovery(currentAcpBinary);
+      vaultCliRunner = buildVaultCliRunner(currentAcpBinary);
     }
 
     if (binaryChanged || dbPathChanged) {
@@ -1035,13 +1742,76 @@ export async function activate(
       })
     );
   }
+  const applyContentionUpdate = (): void => {
+    if (disposed) {
+      return;
+    }
+    if (!isWorkspaceTrusted()) {
+      worktreeViewProvider.setContention([]);
+      statusBar.updateContention(undefined);
+      return;
+    }
+    const editorPaths = extractActiveEditorPaths(vscode);
+    const matches =
+      editorPaths.length > 0 && lastWorktreeDiscovery
+        ? computeClaimContention(lastWorktreeDiscovery.worktrees, editorPaths, {
+            workspaceRoot: resolveWorkspaceRoot(),
+          })
+        : [];
+    worktreeViewProvider.setContention(matches);
+    if (matches.length > 0) {
+      const openFileCount = new Set(matches.flatMap((match) => match.matchedFiles)).size;
+      statusBar.updateContention(`${matches.length} claim(s), ${openFileCount} file(s)`);
+    } else {
+      statusBar.updateContention(undefined);
+    }
+  };
+
+  let contentionTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleContentionUpdate = (): void => {
+    if (disposed) {
+      return;
+    }
+    if (contentionTimer !== undefined) {
+      clearTimeout(contentionTimer);
+    }
+    contentionTimer = setTimeout(() => {
+      contentionTimer = undefined;
+      applyContentionUpdate();
+    }, CONTENTION_DEBOUNCE_MS);
+    contentionTimer.unref?.();
+  };
+
+  trackDisposable(context, {
+    dispose: () => {
+      if (contentionTimer !== undefined) {
+        clearTimeout(contentionTimer);
+        contentionTimer = undefined;
+      }
+    },
+  });
+
+  if (vscode.window?.onDidChangeActiveTextEditor) {
+    trackDisposable(context, vscode.window.onDidChangeActiveTextEditor(() => scheduleContentionUpdate()));
+  }
+  if (vscode.window?.onDidChangeVisibleTextEditors) {
+    trackDisposable(
+      context,
+      vscode.window.onDidChangeVisibleTextEditors(() => scheduleContentionUpdate())
+    );
+  }
+
   const refreshWorktreesInternal = async (): Promise<WorktreeDiscoveryResult | undefined> => {
     if (disposed) {
       return undefined;
     }
     if (!isWorkspaceTrusted()) {
       worktreeViewProvider.setWorktrees([]);
+      worktreeViewProvider.setMainWorkspace(undefined);
+      worktreeViewProvider.setContention([]);
+      lastWorktreeDiscovery = undefined;
       statusBar.updateWorktree("untrusted");
+      statusBar.updateContention(undefined);
       chatViewProvider.postMilestone(
         "Workspace is not trusted; external worktree discovery disabled."
       );
@@ -1052,14 +1822,23 @@ export async function activate(
       if (disposed) {
         return result;
       }
+      lastWorktreeDiscovery = result;
       worktreeViewProvider.setWorktrees(result.worktrees);
       const activeWorktree =
         result.worktrees.find((wt) => wt.active) ?? result.worktrees[0];
+      worktreeViewProvider.setMainWorkspace({
+        name: MAIN_WORKSPACE_LABEL,
+        path: result.workspaceRoot,
+        branch: activeWorktree?.branch,
+        slug: activeWorktree?.slug,
+        claims: activeWorktree?.claims ?? [],
+      });
       if (result.isGitRepo && activeWorktree) {
         statusBar.updateWorktree(activeWorktree.branch, activeWorktree.slug);
       } else if (!result.isGitRepo) {
         statusBar.updateWorktree("no-git");
       }
+      applyContentionUpdate();
       if (result.warnings.length > 0) {
         chatViewProvider.postMilestone(
           `Worktrees refreshed with warning: ${result.warnings[0]}`
@@ -1110,11 +1889,203 @@ export async function activate(
     }
   };
 
+  let claimWatcher: WorktreeClaimWatcher | undefined;
+  if (enableSpokeDiscovery) {
+    claimWatcher = new WorktreeClaimWatcher({
+      claimDirs: WORKTREE_CLAIM_WATCHER_DIRS(resolveWorkspaceRoot()),
+      onChange: () => {
+        if (!disposed) {
+          void refreshWorktreesInternal().catch(() => undefined);
+        }
+      },
+      debounceMs: CONTENTION_DEBOUNCE_MS,
+    });
+    claimWatcher.start();
+    trackDisposable(context, claimWatcher);
+  }
+
+  const openWorktreeFileInternal = async (
+    slugArg?: unknown,
+    relPathArg?: unknown
+  ): Promise<string | undefined> => {
+    if (disposed) {
+      return undefined;
+    }
+    if (!isWorkspaceTrusted()) {
+      const notice = "Workspace is not trusted; virtual worktree documents are disabled.";
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return undefined;
+    }
+    const worktrees = lastWorktreeDiscovery?.worktrees ?? [];
+    let slug =
+      typeof slugArg === "string" && slugArg.trim().length > 0 ? slugArg.trim() : undefined;
+    if (!slug) {
+      const agentWorktrees = worktrees.filter((wt) => !wt.active);
+      if (agentWorktrees.length === 0) {
+        chatViewProvider.postMilestone(
+          "No agent worktrees available to open; spawn an agent task first."
+        );
+        return undefined;
+      }
+      slug =
+        (await vscode.window.showQuickPick(
+          agentWorktrees.map((wt) => wt.slug),
+          { placeHolder: "Select agent worktree" }
+        )) ?? undefined;
+      if (!slug) {
+        return undefined;
+      }
+    }
+    const entry = worktrees.find((wt) => wt.slug === slug);
+    if (!entry) {
+      const msg = `Unknown worktree "${slug}". Refresh the Workspaces & Agent Claims drawer first.`;
+      chatViewProvider.postMilestone(msg);
+      await vscode.window.showWarningMessage(msg);
+      return undefined;
+    }
+    let relPath =
+      typeof relPathArg === "string" && relPathArg.trim().length > 0
+        ? relPathArg.trim()
+        : undefined;
+    if (!relPath) {
+      const candidates = worktreeDocumentService.listRootFiles(entry.path);
+      if (candidates.length === 0) {
+        chatViewProvider.postMilestone(`No readable files at the root of worktree "${slug}".`);
+        return undefined;
+      }
+      relPath =
+        (await vscode.window.showQuickPick(candidates, {
+          placeHolder: `Select file in ${slug}`,
+        })) ?? undefined;
+      if (!relPath) {
+        return undefined;
+      }
+    }
+    const uriString = buildWorktreeVirtualUriString(slug, relPath);
+    try {
+      // Containment + unknown-id validation happens before any editor call.
+      worktreeDocumentService.resolveAccess(slug, relPath);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const notice = `Could not open worktree document ${uriString}: ${detail}`;
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return undefined;
+    }
+    if (!vscode.workspace?.openTextDocument || !vscode.window?.showTextDocument) {
+      const notice = `Virtual document opening is unavailable in this environment (${uriString}).`;
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return undefined;
+    }
+    const uri = vscode.Uri?.parse
+      ? vscode.Uri.parse(uriString)
+      : {
+          scheme: "koality",
+          authority: "worktree",
+          path: `/${slug}/${relPath}`,
+          toString: () => uriString,
+        };
+    try {
+      const document = await vscode.workspace.openTextDocument(uri);
+      await vscode.window.showTextDocument(document, { preview: true });
+      chatViewProvider.postMilestone(
+        `Opened ${uriString} as a read-only virtual document; workspace folder and dirty buffers unchanged.`
+      );
+      return uriString;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const notice = `Could not open worktree document ${uriString}: ${detail}`;
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return undefined;
+    }
+  };
+
+  const spawnAgentTaskInternal = async (
+    request?: unknown
+  ): Promise<AgentTaskSpawnResult | undefined> => {
+    if (disposed) {
+      return undefined;
+    }
+    if (!isWorkspaceTrusted()) {
+      const notice = "Workspace is not trusted; agent task worktree spawning is disabled.";
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return undefined;
+    }
+    const req = isPlainObject(request) ? request : {};
+    const explicitAreas = Array.isArray(req.areas)
+      ? req.areas.filter(
+          (area): area is string => typeof area === "string" && area.trim().length > 0
+        )
+      : [];
+    const workspaceRoot = resolveWorkspaceRoot();
+    let areas = explicitAreas;
+    if (areas.length === 0) {
+      const segments = new Set<string>();
+      for (const editorPath of extractActiveEditorPaths(vscode)) {
+        const rel = path.relative(workspaceRoot, editorPath);
+        if (rel.length === 0 || rel.startsWith("..") || path.isAbsolute(rel)) {
+          continue;
+        }
+        const first = rel.split(/[\\/]+/)[0];
+        if (first && first.length > 0) {
+          segments.add(first);
+        }
+      }
+      areas = [...segments].sort();
+    }
+    if (areas.length === 0) {
+      const notice =
+        "Agent task needs an area claim: open an editor file inside a top-level folder or pass areas in the request.";
+      chatViewProvider.postMilestone(notice);
+      return undefined;
+    }
+    const explicitSlug = normalizeNonEmptyString(req.slug);
+    const slug =
+      explicitSlug ??
+      (deriveAgentTaskSlugFromArea(areas[0]) || localTimestampSlug());
+    const agent = normalizeNonEmptyString(req.agent) ?? "koality-ide";
+    try {
+      const result = await spawnAgentTask({
+        workspaceRoot,
+        slug,
+        areas,
+        agent,
+        harnessBinaryPath: currentAcpBinary,
+        harnessArgsPrefix: options.spokeCliArgsPrefix,
+        env: vaultProxy.mergeInjectionEnv(options.spokeCliEnv),
+      });
+      if (disposed) {
+        return result;
+      }
+      chatViewProvider.postMilestone(
+        `Spawned isolated agent worktree "${result.slug}" on branch ${result.branch} (${
+          result.mode === "harness-cli" ? "harness CLI" : "local git fallback"
+        }) under scratch/worktrees; developer buffers untouched.`
+      );
+      await vscode.commands.executeCommand("koality.refreshWorktrees");
+      return result;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const notice = `Agent task spawn failed: ${detail}`;
+      chatViewProvider.postMilestone(notice);
+      await vscode.window.showWarningMessage(notice);
+      return undefined;
+    }
+  };
+
   if (vscode.workspace?.onDidGrantWorkspaceTrust) {
     trackDisposable(
       context,
       vscode.workspace.onDidGrantWorkspaceTrust(() => {
         handleRuntimeConfigChange();
+        reconcileTerminalBridge(readRuntimeConfig().terminalAgentBridgeMode);
+        void executeAgentStartupFocus(vscode, readRuntimeConfig().startupMode).catch(
+          () => undefined
+        );
         if (enableSpokeDiscovery) {
           void refreshWorktreesInternal().catch(() => undefined);
           void refreshSpokesInternal().catch(() => undefined);
@@ -1175,6 +2146,10 @@ export async function activate(
   trackDisposable(
     context,
     vscode.window.registerTreeDataProvider(WorktreeViewProvider.viewType, worktreeViewProvider)
+  );
+  trackDisposable(
+    context,
+    vscode.window.registerTreeDataProvider(VaultViewProvider.viewType, vaultViewProvider)
   );
 
   trackDisposable(
@@ -1446,6 +2421,93 @@ export async function activate(
 
   trackDisposable(
     context,
+    vscode.commands.registerCommand(
+      "koality.openWorktreeFile",
+      async (slugArg?: unknown, relPathArg?: unknown): Promise<string | undefined> => {
+        return openWorktreeFileInternal(slugArg, relPathArg);
+      }
+    )
+  );
+
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.spawnAgentTask",
+      async (request?: unknown): Promise<AgentTaskSpawnResult | undefined> => {
+        return spawnAgentTaskInternal(request);
+      }
+    )
+  );
+
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.openSemanticMerge",
+      async (request?: unknown): Promise<ThreeWayMergeResult | undefined> => {
+        return openSemanticMergeInternal(request);
+      }
+    )
+  );
+
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.vaultRefresh",
+      async (): Promise<VaultAuthStatusSnapshot> => {
+        const snapshot = await authStatusService.getStatus(isWorkspaceTrusted());
+        vaultViewProvider.setSnapshot(snapshot);
+        if (!snapshot.available && snapshot.detail) {
+          chatViewProvider.postMilestone(vaultProxy.redact(snapshot.detail));
+        }
+        return snapshot;
+      }
+    )
+  );
+
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.vaultSignIn",
+      async (providerId?: unknown): Promise<VaultLoginResult | undefined> => {
+        const provider =
+          typeof providerId === "string" && providerId.trim().length > 0
+            ? providerId.trim().toLowerCase()
+            : "";
+        if (provider.length === 0) {
+          const missingProvider = "Specify a provider to authenticate, for example \"anthropic\" or \"gemini\".";
+          chatViewProvider.postMilestone(missingProvider);
+          await vscode.window.showWarningMessage(missingProvider);
+          return undefined;
+        }
+        if (!isWorkspaceTrusted()) {
+          const notice = `Workspace is not trusted; vault authentication for "${provider}" is disabled.`;
+          chatViewProvider.postMilestone(notice);
+          await vscode.window.showWarningMessage(notice);
+          return undefined;
+        }
+
+        chatViewProvider.postMilestone(`Starting PKCE sign-in for ${provider}...`);
+        const result = await vaultLoginService.login(provider);
+        if (result.ok) {
+          if (result.injected === false) {
+            chatViewProvider.postMilestone(
+              `Sign-in for ${provider} completed; the IDE did not inject credentials because the harness CLI vault holds a different value for this provider.`
+            );
+          }
+          await vscode.commands.executeCommand("koality.vaultRefresh");
+        } else {
+          const detail = result.detail ?? result.reason ?? "unknown failure";
+          const notice = `Sign-in for ${provider} failed: ${detail}`;
+          chatViewProvider.postMilestone(vaultProxy.redact(notice));
+          await vscode.window.showWarningMessage(vaultProxy.redact(notice));
+        }
+        return result;
+      }
+    )
+  );
+
+  trackDisposable(
+    context,
     vscode.commands.registerCommand("koality.cancelTurn", async (): Promise<boolean> => {
       return cancelActiveTurn();
     })
@@ -1549,8 +2611,7 @@ export async function activate(
   trackDisposable(
     context,
     vscode.commands.registerCommand(
-      "koality.newSession",
-      async (): Promise<string | null | undefined> => {
+      "koality.newSession",      async (): Promise<string | null | undefined> => {
         if (activeTurn || pendingPromptCount > 0) {
           chatViewProvider.postMilestone(
             "Cannot start a new session while an agent turn is active."
@@ -1572,13 +2633,19 @@ export async function activate(
             await closeAcpSessionIfSupported(agentHost, previousAcpSessionId);
           }
           try {
-            const created = await agentHost.newSession(
-              resolvedAcpCwd,
-              [],
-              currentDefaultModel ? { model: currentDefaultModel } : undefined
-            );
+            const created = await agentHost.newSession(resolvedAcpCwd, [], {
+              ...(currentDefaultModel ? { model: currentDefaultModel } : {}),
+              ...buildReasoningSessionMetadata(),
+            });
             acpSessionId = created.sessionId;
             sessionSync.setActiveSessionId(acpSessionId);
+            if (reasoningControls.thinkingBudget > 0) {
+              chatViewProvider.postMilestone(
+                `Reasoning config forwarded with session/new metadata: thinking ${describeReasoningControls(
+                  reasoningControls
+                )}. Note: the current harness CLI ACP adapter (internal/chat/acp.go) does not yet consume these fields.`
+              );
+            }
             chatViewProvider.postMilestone(`Started new ACP session ${acpSessionId}.`);
             return acpSessionId;
           } catch (err) {
@@ -1639,16 +2706,248 @@ export async function activate(
     )
   );
 
+  // --- Local LLM HUD (Slice 10) --------------------------------------------
+  // Manual, explicit-user-action probe only: loopback endpoints with bounded
+  // timeouts; hardware tier via `harness local onboarding --profile-only
+  // --json` when the CLI is resolvable. Nothing here scans at startup.
+  const localHardwareProfileLoader = async (): Promise<unknown> => {
+    if (options.localHardwareProfileLoader) {
+      return options.localHardwareProfileLoader();
+    }
+    const localCliRunner = new HarnessCliRunner({
+      binaryPath: normalizeNonEmptyString(options.spokeBinaryPath) ?? currentAcpBinary,
+      argsPrefix: options.spokeCliArgsPrefix,
+      cwd: resolveWorkspaceRoot(),
+      env: vaultProxy.mergeInjectionEnv(options.spokeCliEnv),
+      timeoutMs: 8_000,
+    });
+    return localCliRunner.runJson(["local", "onboarding", "--profile-only", "--json"]);
+  };
+  const probeLocalRuntimeInternal = async (): Promise<string> => {
+    if (disposed) {
+      return "";
+    }
+    const fetchImpl =
+      options.localProbeFetch ??
+      ((url: string, init?: { signal?: AbortSignal }) => fetch(url, init));
+    const targets = options.localProbeTargets ?? DEFAULT_LOCAL_PROBE_TARGETS;
+    const [results, hardwareRaw] = await Promise.all([
+      Promise.all(targets.map((target) => probeLocalEndpoint(fetchImpl, { target }))),
+      localHardwareProfileLoader().catch(() => undefined),
+    ]);
+    const hud = formatLocalHud(results, parseHardwareProfile(hardwareRaw));
+    if (!disposed) {
+      chatViewProvider.postLocalHud(hud);
+      const onlineCount = results.filter((result) => result.status === "online").length;
+      chatViewProvider.postMilestone(
+        `Local LLM HUD refreshed: ${onlineCount}/${results.length} runtime endpoint(s) online (manual probe).`
+      );
+    }
+    return hud;
+  };
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand("koality.probeLocalRuntime", async (): Promise<string> => {
+      return probeLocalRuntimeInternal();
+    })
+  );
+
+  // --- Auto-updater (Slice 12) ----------------------------------------------
+  // Information-only update checker. Both knobs are application-scoped, so
+  // workspace content can never set them; the consent gate is the explicit
+  // `koality.updateCheckEnabled` opt-in (default false). The automatic path
+  // is additionally floored by MIN_CHECK_INTERVAL_MS (no polling loops);
+  // `koality.checkForUpdates` is an explicit user action and bypasses both
+  // gates. NO auto-download, NO auto-install: a newer release surfaces as an
+  // information notification whose only action opens the release page.
+  const resolveRunningIdeVersion = (): string | undefined => {
+    const explicit = normalizeNonEmptyString(options.ideVersion);
+    if (explicit) {
+      return explicit;
+    }
+    // Feature-detected: the packaged extension resolves its own manifest.
+    const self = vscode.extensions?.getExtension?.("koality-assured.koality-assured-core");
+    const version = self?.packageJSON?.version;
+    return typeof version === "string" ? version : undefined;
+  };
+  const checkForUpdatesInternal = async (
+    manual?: boolean
+  ): Promise<UpdateCheckOutcome | undefined> => {
+    if (disposed) {
+      return undefined;
+    }
+    const koalityConfig = vscode.workspace?.getConfiguration?.("koality");
+    const enabled = koalityConfig?.get<boolean>("updateCheckEnabled", false) === true;
+    const endpoint =
+      koalityConfig?.get<string>("updateEndpoint", DEFAULT_UPDATE_ENDPOINT) ??
+      DEFAULT_UPDATE_ENDPOINT;
+    const fetchImpl =
+      options.updateFetch ??
+      ((url: string, init?: { signal?: AbortSignal }) => fetch(url, init));
+    return runUpdateCheck({
+      vscode,
+      enabled,
+      endpoint,
+      currentVersion: resolveRunningIdeVersion(),
+      globalState: context.globalState,
+      fetchImpl,
+      now: options.updateNow,
+      manual,
+      ...(options.updateIntervalMs !== undefined
+        ? { intervalMs: options.updateIntervalMs }
+        : {}),
+    });
+  };
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.checkForUpdates",
+      async (): Promise<UpdateCheckOutcome | undefined> => {
+        return checkForUpdatesInternal(true);
+      }
+    )
+  );
+
+  // --- Terminal→agent feed commands (Slice 11) ------------------------------
+  // Explicit user invocation only: injects the latest bounded terminal result
+  // into the EXISTING prompt path (submitPrompt → onPromptSubmitted →
+  // submitPromptToAcp). Nothing is auto-sent, nothing is auto-run.
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.sendTerminalContextToAgent",
+      async (request?: unknown): Promise<boolean> => {
+        if (disposed) {
+          return false;
+        }
+        if (!isWorkspaceTrusted()) {
+          const notice =
+            "Workspace is not trusted; the terminal context feed is disabled.";
+          chatViewProvider.postMilestone(notice);
+          await vscode.window.showWarningMessage(notice);
+          return false;
+        }
+        const last = lastTerminalResultInternal();
+        if (!last) {
+          const notice =
+            "No terminal command results captured yet. Enable koality.terminalAgentBridge (\"native\" or \"all\") and run a command in a terminal with shell integration.";
+          chatViewProvider.postMilestone(notice);
+          await vscode.window.showInformationMessage(notice);
+          return false;
+        }
+        const explicitRequest = isPlainObject(request)
+          ? typeof (request as Record<string, unknown>).requestText === "string"
+            ? ((request as Record<string, unknown>).requestText as string)
+            : undefined
+          : undefined;
+        const promptPayload = buildTerminalContextPrompt(last, {
+          requestText: explicitRequest,
+        });
+        chatViewProvider.postMilestone(
+          `Sending last terminal result (${last.command ?? "unknown command"}, exit ${last.exitCode}) to the agent...`
+        );
+        await chatViewProvider.submitPrompt(promptPayload);
+        return true;
+      }
+    )
+  );
+
+  trackDisposable(
+    context,
+    vscode.commands.registerCommand(
+      "koality.runStagedTerminalCommand",
+      async (
+        commandArg?: unknown
+      ): Promise<{ ran: boolean; mode: "native" | "clipboard" | "blocked" } | undefined> => {
+        if (disposed) {
+          return undefined;
+        }
+        const command =
+          typeof commandArg === "string" ? commandArg.trim().slice(0, MAX_STAGED_COMMAND_CHARS) : "";
+        if (command.length === 0) {
+          return undefined;
+        }
+        if (!isWorkspaceTrusted()) {
+          const notice =
+            "Workspace is not trusted; staged terminal commands are disabled.";
+          chatViewProvider.postMilestone(notice);
+          await vscode.window.showWarningMessage(notice);
+          return { ran: false, mode: "blocked" };
+        }
+        // Fail-closed staged-run classification: auto-run ONLY when the guard
+        // positively classifies the command as safe. Destructive AND
+        // unclassifiable commands (shell operators with unmodeled targets,
+        // unknown programs, dot-sourced scripts) degrade to the manual path.
+        const verdict: CommandSafetyVerdict = evaluateStagedCommand(command);
+        const shellIntegration = vscode.window.activeTerminal?.shellIntegration;
+        const canExecute =
+          verdict.classification === "safe" &&
+          typeof shellIntegration?.executeCommand === "function";
+        if (canExecute && shellIntegration?.executeCommand) {
+          // Explicit user invocation (Enter on a staged chip): the command was
+          // proposed by the agent but the human pressed the key. Destructive
+          // commands never reach this branch (denylist guard below).
+          shellIntegration.executeCommand(command);
+          chatViewProvider.postMilestone(
+            `Staged command sent to terminal: ${command}`
+          );
+          return { ran: true, mode: "native" };
+        }
+        // Degrade path: never auto-run; copy to clipboard + open a terminal so
+        // the user pastes manually. This staging UX is a convenience, NOT a
+        // security boundary.
+        const reason =
+          verdict.classification === "destructive"
+            ? `auto-run blocked by the destructive-command guard (${verdict.reason})`
+            : verdict.classification === "unclassified"
+              ? `auto-run blocked (unclassifiable command; fail-closed guard: ${verdict.reason})`
+              : "native shell integration unavailable";
+        let copied = false;
+        if (vscode.env?.clipboard) {
+          try {
+            await vscode.env.clipboard.writeText(command);
+            copied = true;
+          } catch {
+            copied = false;
+          }
+        }
+        let opened = false;
+        try {
+          await vscode.commands.executeCommand("workbench.action.terminal.new");
+          opened = true;
+        } catch {
+          opened = false;
+        }
+        chatViewProvider.postMilestone(
+          `Staged command NOT executed (${reason}).${
+            copied ? " Copied to clipboard" : " Clipboard unavailable; select the command in the chat"
+          }${opened ? " and opened a terminal for manual paste" : ""}. Staging is a convenience, not a security boundary.`
+        );
+        return { ran: false, mode: "clipboard" };
+      }
+    )
+  );
+
   if (enableSpokeDiscovery && isWorkspaceTrusted()) {
     void refreshWorktreesInternal().catch(() => undefined);
     void refreshSpokesInternal().catch(() => undefined);
   }
+
+  // Slice 12: one opt-in automatic update check per activation (bounded,
+  // information-only, default OFF). Fire-and-forget; failures degrade to a
+  // skipped/none outcome inside runUpdateCheck and never block activation.
+  void checkForUpdatesInternal(false).catch(() => undefined);
+
+  // Agent-first boot: reveal the Koality Harness view container and focus Agent Chat.
+  await executeAgentStartupFocus(vscode, initialConfig.startupMode);
 
   return {
     statusBar,
     chatViewProvider,
     spokeHubViewProvider,
     worktreeViewProvider,
+    vaultViewProvider,
+    vaultProxy,
     sessionSync,
     compactionService,
     get spokeManager(): SpokeManagerService {
@@ -1657,15 +2956,30 @@ export async function activate(
     get worktreeDiscovery(): WorktreeDiscoveryService {
       return worktreeDiscovery;
     },
+    worktreeDocumentService,
+    streamingDiff,
+    semanticMergePanel,
+    get terminalBridge(): TerminalAgentBridge | undefined {
+      return terminalBridge;
+    },
+    checkForUpdates: (manual?: boolean): Promise<UpdateCheckOutcome | undefined> =>
+      checkForUpdatesInternal(manual),
+    getTerminalResults: (): readonly TerminalCommandResult[] =>
+      terminalBridge?.getResults() ?? [],
     get agentHost(): HarnessAgentHostService | undefined {
       return agentHost;
     },
     get agentCapabilities(): AcpAgentCapabilities | undefined {
       return agentCapabilities;
     },
+    get initializeResult(): Record<string, unknown> | undefined {
+      return lastInitializeResult;
+    },
     ensureAgentHost,
     getActiveSessionId: () => sessionSync.getActiveSessionId(),
     getCompactionCheckpoint: (sessionId: string) => compactionCheckpoints.get(sessionId),
+    getReasoningControls: () => ({ ...reasoningControls }),
+    probeLocalRuntime: probeLocalRuntimeInternal,
     setActiveSessionId: (sessionId: string | null) => {
       if (sessionId === null) {
         const previousAcpSessionId = acpSessionId;
