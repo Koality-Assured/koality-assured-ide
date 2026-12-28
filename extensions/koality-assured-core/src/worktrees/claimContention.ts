@@ -42,6 +42,17 @@ function isWithinLexically(child: string, parent: string): boolean {
 }
 
 /**
+ * True for drive-qualified Windows absolute paths ("C:/x", "D:\\y"). Claim
+ * manifests are authored on whichever platform the agent ran on, so these
+ * must be recognized as absolute even when the IDE host is POSIX (where
+ * node:path reports them as relative and would wrongly resolve them under
+ * the workspace root).
+ */
+function isWindowsDriveAbsolutePath(value: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(value);
+}
+
+/**
  * Resolves a claim area string to a concrete candidate filesystem path.
  * Returns undefined when the area is not a usable path (empty, UNC, wildcard).
  */
@@ -53,7 +64,7 @@ export function normalizeClaimAreaPath(area: string, workspaceRoot?: string): st
   if (trimmed.includes("*") || trimmed.includes("?")) {
     return undefined;
   }
-  if (path.isAbsolute(trimmed)) {
+  if (path.isAbsolute(trimmed) || isWindowsDriveAbsolutePath(trimmed)) {
     return path.normalize(trimmed);
   }
   const root = workspaceRoot?.trim();

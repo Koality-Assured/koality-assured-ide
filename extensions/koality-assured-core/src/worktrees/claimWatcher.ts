@@ -1,4 +1,5 @@
 import { statSync, watch, type FSWatcher } from "node:fs";
+import path from "node:path";
 
 /**
  * Bounded file watcher for worktree claim directories. Follows the
@@ -14,7 +15,12 @@ import { statSync, watch, type FSWatcher } from "node:fs";
  * existence via fs.stat, retry with short backoff up to a bounded number
  * of consecutive attempts, then degrade silently — the on-demand
  * `koality.refreshWorktrees` command keeps working. Watcher `error` events
- * (e.g. EPERM on POSIX) feed the same chain. Directories that do not exist
+ * (e.g. EPERM on Windows/macOS) feed the same chain. POSIX (inotify) dies
+ * silently when the watched directory is removed, so each registered
+ * watcher also arms a parent sentinel `fs.watch` that makes the
+ * directory's removal (and recreation) observable on every platform,
+ * event-driven and without polling; the sentinel only verifies existence
+ * and never schedules onChange. Directories that do not exist
  * at start() are skipped (as before) and are picked up by the next
  * activation or manual refresh.
  */
@@ -44,6 +50,7 @@ export class WorktreeClaimWatcher {
   private readonly maxRestartAttempts: number;
   private readonly restartBackoffMs: number;
   private readonly watchers = new Map<string, FSWatcher>();
+  private readonly parentSentinels = new Map<string, FSWatcher>();
   private readonly restartAttempts = new Map<string, number>();
   private readonly restartTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly degradedDirs = new Set<string>();
@@ -115,6 +122,7 @@ export class WorktreeClaimWatcher {
         this.handleWatcherTeardown(dir);
       });
       this.watchers.set(dir, watcher);
+      this.armParentSentinel(dir);
       this.restartAttempts.delete(dir);
       this.degradedDirs.delete(dir);
       this.floodEventCount = 0;
@@ -136,6 +144,11 @@ export class WorktreeClaimWatcher {
       }
     }
     if (this.disposed) {
+      return;
+    }
+    if (this.degradedDirs.has(dir) || this.restartTimers.has(dir)) {
+      // A teardown chain is already running (or degradation is recorded):
+      // collapse duplicate triggers (error event, flood burst, sentinel).
       return;
     }
     const attempts = this.restartAttempts.get(dir) ?? 0;
@@ -162,6 +175,66 @@ export class WorktreeClaimWatcher {
     }, this.restartBackoffMs * (attempts + 1));
     timer.unref?.();
     this.restartTimers.set(dir, timer);
+  }
+
+  /**
+   * POSIX `fs.watch` dies silently when the watched directory is removed:
+   * neither an `error` event nor a callback burst arrives, so the bounded
+   * re-registration chain would never trigger. The parent sentinel (which
+   * survives the child's deletion) makes the child's removal and
+   * recreation observable on every platform.
+   */
+  private armParentSentinel(dir: string): void {
+    if (this.parentSentinels.has(dir)) {
+      return;
+    }
+    try {
+      const sentinel = watch(path.dirname(dir), { persistent: false }, () => {
+        this.verifyDirAlive(dir);
+      });
+      sentinel.on("error", () => {
+        // The parent itself is gone or unwatchable; a later successful
+        // registration re-arms a fresh sentinel.
+        this.parentSentinels.delete(dir);
+        try {
+          sentinel.close();
+        } catch {
+          // Already torn down by the runtime.
+        }
+        if (!this.disposed) {
+          this.handleWatcherTeardown(dir);
+        }
+      });
+      this.parentSentinels.set(dir, sentinel);
+    } catch {
+      // No sentinel available (parent missing or unwatchable): the watcher
+      // error event and flood detection still feed the bounded chain on
+      // the platforms that report them.
+    }
+  }
+
+  private verifyDirAlive(dir: string): void {
+    if (this.disposed) {
+      return;
+    }
+    let exists = false;
+    try {
+      exists = statSync(dir).isDirectory();
+    } catch {
+      exists = false;
+    }
+    if (!exists) {
+      // The claim directory vanished: run the bounded chain (retries,
+      // then documented degradation). Duplicate triggers are collapsed by
+      // the chain's idempotency guard.
+      this.handleWatcherTeardown(dir);
+      return;
+    }
+    if (!this.watchers.has(dir)) {
+      // Deleted and recreated (possibly between retries): re-register;
+      // success resets attempts and clears degradation.
+      this.registerWatcher(dir);
+    }
   }
 
   private scheduleChange(sourceDir: string): void {
@@ -210,6 +283,14 @@ export class WorktreeClaimWatcher {
       clearTimeout(timer);
     }
     this.restartTimers.clear();
+    for (const sentinel of this.parentSentinels.values()) {
+      try {
+        sentinel.close();
+      } catch {
+        // Ignore close failures during teardown.
+      }
+    }
+    this.parentSentinels.clear();
     for (const watcher of this.watchers.values()) {
       try {
         watcher.close();

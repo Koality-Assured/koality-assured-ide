@@ -263,8 +263,13 @@ export async function fetchLatestRelease(
       : MAX_RESPONSE_BYTES;
 
   const controller = new AbortController();
+  // The abort timer is the handle that enforces the bounded-timeout contract
+  // for fetches honoring the signal, so it is intentionally NOT unref'd:
+  // unref'ing it let the event loop drain while a check was still pending
+  // (node:test then cancelled the suite with "Promise resolution is still
+  // pending but the event loop has already resolved"). It is always cleared
+  // in `finally`, so it can never outlive the check or hold the process open.
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  timer.unref?.();
   try {
     let response: Response;
     try {

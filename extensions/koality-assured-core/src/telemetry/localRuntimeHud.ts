@@ -158,18 +158,22 @@ export async function probeLocalEndpoint(
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  timer.unref?.();
+  // The raced timeout timer is the handle that enforces the bounded-timeout
+  // contract, so it is intentionally NOT unref'd: unref'ing it allowed the
+  // event loop to drain while a probe was still pending (node:test then
+  // cancelled the suite with "Promise resolution is still pending but the
+  // event loop has already resolved"). It is always cleared in `finally`,
+  // so it can never outlive the probe or hold the process open.
+  let raceTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const response = await Promise.race([
       fetchImpl(target.url, { signal: controller.signal, redirect: "manual" }),
       new Promise<never>((_, reject) => {
-        const raceTimer = setTimeout(() => {
+        raceTimer = setTimeout(() => {
           const err = new Error("timeout");
           err.name = "TimeoutError";
           reject(err);
         }, timeoutMs);
-        raceTimer.unref?.();
       }),
     ]);
     const responseLike = response as { redirected?: boolean; type?: string };
@@ -222,7 +226,9 @@ export async function probeLocalEndpoint(
       errorSummary: summary,
     };
   } finally {
-    clearTimeout(timer);
+    if (raceTimer !== undefined) {
+      clearTimeout(raceTimer);
+    }
     controller.abort();
   }
 }
